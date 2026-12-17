@@ -16,6 +16,7 @@ package gce
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -29,6 +30,8 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	alphacompute "google.golang.org/api/compute/v0.alpha"
+	previewcompute "google.golang.org/api/compute/v1.preview"
+	"google.golang.org/api/option"
 )
 
 const (
@@ -73,6 +76,7 @@ func TestMockGCEServer(t *testing.T) {
 	t.Run("ClearHandlers", testClearHandlers)
 	t.Run("ListMultiMigMembers", testListMultiMigMembers)
 	t.Run("WantedMigsState", testWantedMigsState)
+	t.Run("AcceleratorInterconnectHandlers", testAcceleratorInterconnectHandlers)
 }
 
 func testListMultiMigMembers(t *testing.T) {
@@ -3776,5 +3780,849 @@ func testConfigureAcceleratorTopologies(t *testing.T) {
 	topo := gceResources.MigTopologies[igmName][topoID]
 	if topo.AcceleratorTopologyState.CurrentState != activeState {
 		t.Errorf("Expected state %s, got %s", activeState, topo.AcceleratorTopologyState.CurrentState)
+	}
+}
+
+type airTestEnv struct {
+	server           *httptest.Server
+	previewSvc       *previewcompute.Service
+	sliceName        string
+	interconnectName string
+	igmName          string
+	partID           string
+	subblockURL      string
+	insertReq        *previewcompute.AcceleratorInterconnectsInsertRequest
+}
+
+func newAirTestEnv(t *testing.T) *airTestEnv {
+	t.Helper()
+	server := httptest.NewServer(CreateMux())
+	t.Cleanup(server.Close)
+
+	previewSvc, err := previewcompute.NewService(
+		context.Background(), option.WithEndpoint(server.URL), option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatalf("Failed to create preview compute service: %v", err)
+	}
+
+	sliceName := "air-slice"
+	interconnectName := sliceName + "-testhash"
+	igmName := "air-igm-1"
+	partID := "part-2x4x4-0"
+	subblockURL := fmt.Sprintf(
+		"projects/%s/zones/%s/reservations/mock-res/reservationBlocks/blk-0/reservationSubBlocks/%s",
+		testProject, testZone, igmName,
+	)
+	insertReq := &previewcompute.AcceleratorInterconnectsInsertRequest{
+		Resource: &previewcompute.AcceleratorInterconnect{
+			Name:                interconnectName,
+			Description:         "slice-uid-1234",
+			AcceleratorTopology: "2x4x4",
+			ReactivationMode:    "MANUAL",
+			Labels:              map[string]string{"env": "test"},
+			Annotations:         map[string]string{"a": "b"},
+			Params: &previewcompute.AcceleratorInterconnectParams{
+				CapacityPool: &previewcompute.CapacityPool{
+					PartitionIds: []string{partID},
+				},
+			},
+		},
+	}
+	return &airTestEnv{
+		server:           server,
+		previewSvc:       previewSvc,
+		sliceName:        sliceName,
+		interconnectName: interconnectName,
+		igmName:          igmName,
+		partID:           partID,
+		subblockURL:      subblockURL,
+		insertReq:        insertReq,
+	}
+}
+
+func (e *airTestEnv) postJSON(t *testing.T, path, body string) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodPost, e.server.URL+path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := e.server.Client().Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST %s failed: err=%v status=%v", path, err, resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+}
+
+func (e *airTestEnv) deleteJSON(t *testing.T, path, body string) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodDelete, e.server.URL+path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := e.server.Client().Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE %s failed: err=%v status=%v", path, err, resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+}
+
+func (e *airTestEnv) pollOp(t *testing.T, opName string) alphacompute.Operation {
+	t.Helper()
+	opURL := fmt.Sprintf("%s/projects/%s/zones/%s/operations/%s",
+		e.server.URL, testProject, testZone, opName)
+	resp, err := e.server.Client().Get(opURL)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET op %s failed: err=%v status=%v", opName, err, resp.StatusCode)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var op alphacompute.Operation
+	if err := json.NewDecoder(resp.Body).Decode(&op); err != nil {
+		t.Fatalf("Failed to decode op %s: %v", opName, err)
+	}
+	return op
+}
+
+func (e *airTestEnv) qfURL() string {
+	return fmt.Sprintf("%s/projects/%s/zones/%s/acceleratorInterconnects:queryFormability",
+		e.server.URL, testProject, testZone)
+}
+
+func (e *airTestEnv) getURL() string {
+	return fmt.Sprintf("%s/projects/%s/zones/%s/acceleratorInterconnects/%s",
+		e.server.URL, testProject, testZone, e.interconnectName)
+}
+
+func newSimpleAirInsertReq(name, topo, part string) *previewcompute.AcceleratorInterconnectsInsertRequest {
+	return &previewcompute.AcceleratorInterconnectsInsertRequest{
+		Resource: &previewcompute.AcceleratorInterconnect{
+			Name:                name,
+			AcceleratorTopology: topo,
+			Params: &previewcompute.AcceleratorInterconnectParams{
+				CapacityPool: &previewcompute.CapacityPool{
+					PartitionIds: []string{part},
+				},
+			},
+		},
+	}
+}
+
+func testAcceleratorInterconnectHandlers(t *testing.T) {
+	env := newAirTestEnv(t)
+	testAirQueryFormability(t, env)
+	testAirInsertAndConflicts(t, env)
+	testAirGetAndHealthInjection(t, env)
+	testAirDeleteRetentionAndOpStatus(t, env)
+	testAirErrorAndTimeoutInjection(t, env)
+}
+
+func testAirQueryFormability(t *testing.T, env *airTestEnv) {
+	// 1. Inject topology info for two IGMs so QueryFormability sees them as FREE / RUNNING.
+	for _, tc := range []struct {
+		igm  string
+		part string
+	}{
+		{igm: env.igmName, part: env.partID},
+		{igm: "air-igm-2", part: "part-2x4x4-1"},
+	} {
+		payload := fmt.Sprintf(`{
+			"sliceName": "%s",
+			"igmName": "%s",
+			"topologies": {
+				"%s": {
+					"acceleratorTopology": "2x4x4",
+					"acceleratorTopologyHealth": "HEALTHY",
+					"instancesHealth": "ALL_HEALTHY"
+				}
+			}
+		}`, env.sliceName, tc.igm, tc.part)
+		env.postJSON(t, "/inject/topology-info", payload)
+	}
+
+	// 2. QueryFormability via real compute/v1.preview client:
+	//    - matched subblocks return FREE + RUNNING with their own subblock URLs
+	//    - unmatched subblock returns NOT_READY + Error
+	subblock2 := "air-igm-2"
+	qfResp, err := env.previewSvc.AcceleratorInterconnects.QueryFormability(
+		testProject, testZone, &previewcompute.QueryFormabilityRequest{
+			Subblocks: []string{env.subblockURL, subblock2, "unknown-subblock"},
+		},
+	).Do()
+	if err != nil {
+		t.Fatalf("QueryFormability via preview client failed: %v", err)
+	}
+	if len(qfResp.Items) != 3 {
+		t.Fatalf("Expected 3 QueryFormability items (2 matched + 1 unmatched), got %d: %+v",
+			len(qfResp.Items), qfResp.Items)
+	}
+	byPart := make(map[string]*previewcompute.PartitionFormability)
+	var unmatchedItem *previewcompute.PartitionFormability
+	for _, item := range qfResp.Items {
+		if item.PartitionId == "" {
+			unmatchedItem = item
+			continue
+		}
+		byPart[item.PartitionId] = item
+	}
+	assertFreeRunning := func(part, wantSubblock string) {
+		t.Helper()
+		p := byPart[part]
+		if p == nil || p.Subblock != wantSubblock || p.Status == nil ||
+			p.Status.UsageState != usageStateFree || p.Status.InstanceState != airInstanceStateRunning {
+			t.Fatalf("Unexpected formability for %s: %+v", part, p)
+		}
+	}
+	assertFreeRunning(env.partID, env.subblockURL)
+	assertFreeRunning("part-2x4x4-1", subblock2)
+	if unmatchedItem == nil || unmatchedItem.Subblock != "unknown-subblock" ||
+		unmatchedItem.Status == nil || unmatchedItem.Status.InstanceState != airInstanceStateNotReady ||
+		unmatchedItem.Status.Error == nil {
+		t.Fatalf("Expected NOT_READY + Error item for unknown-subblock, got %+v", unmatchedItem)
+	}
+
+	// Malformed JSON to :queryFormability returns 400 Bad Request.
+	badResp, err := env.server.Client().Post(env.qfURL(), "application/json", strings.NewReader("{bad json"))
+	if err != nil || badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("Expected 400 for malformed QueryFormability JSON, got err=%v status=%v",
+			err, badResp.StatusCode)
+	}
+	_ = badResp.Body.Close()
+}
+
+func testAirInsertAndConflicts(t *testing.T, env *airTestEnv) {
+	// 3. InsertAcceleratorInterconnect via real previewcompute client.
+	icSvc := env.previewSvc.AcceleratorInterconnects
+	insOp, err := icSvc.Insert(testProject, testZone, env.insertReq).RequestId("req-1").Do()
+	if err != nil {
+		t.Fatalf("InsertAcceleratorInterconnect via preview client failed: %v", err)
+	}
+	if insOp.Status != opStatusDone || insOp.Error != nil {
+		t.Fatalf("Expected DONE op without error, got %+v", insOp)
+	}
+
+	// QueryFormability after insert -> IN_USE with acceleratorInterconnect ref.
+	qfAfterIns, err := icSvc.QueryFormability(
+		testProject, testZone,
+		&previewcompute.QueryFormabilityRequest{Subblocks: []string{env.subblockURL}},
+	).Do()
+	if err != nil {
+		t.Fatalf("QueryFormability after insert failed: %v", err)
+	}
+	wantRef := fmt.Sprintf("projects/%s/zones/%s/acceleratorInterconnects/%s",
+		testProject, testZone, env.interconnectName)
+	if len(qfAfterIns.Items) != 1 || qfAfterIns.Items[0].Status.UsageState != usageStateInUse ||
+		qfAfterIns.Items[0].Status.AcceleratorInterconnect != wantRef {
+		t.Fatalf("Expected IN_USE with ref %q, got %+v", wantRef, qfAfterIns.Items)
+	}
+
+	// 4. Duplicate insert:
+	//    - same name + same requestId -> idempotent 200 OK
+	//    - same name + different requestId -> 409 Conflict
+	//    - different name + already-claimed partition -> DONE op with INVALID_ARGUMENT error
+	if _, err := icSvc.Insert(testProject, testZone, env.insertReq).RequestId("req-1").Do(); err != nil {
+		t.Fatalf("Expected idempotent 200 OK for same requestId, got err=%v", err)
+	}
+	insertURL := fmt.Sprintf("%s/projects/%s/zones/%s/acceleratorInterconnects?requestId=req-other",
+		env.server.URL, testProject, testZone)
+	sameNameBody, _ := json.Marshal(env.insertReq)
+	sameNameResp, err := env.server.Client().Post(insertURL, "application/json", bytes.NewReader(sameNameBody))
+	if err != nil || sameNameResp.StatusCode != http.StatusConflict {
+		t.Fatalf("Expected 409 for same name with different requestId, got err=%v status=%v",
+			err, sameNameResp.StatusCode)
+	}
+	_ = sameNameResp.Body.Close()
+
+	partConflictReq := newSimpleAirInsertReq("other-slice-testhash", "2x4x4", env.partID)
+	conflictOp, err := icSvc.Insert(testProject, testZone, partConflictReq).RequestId("req-2").Do()
+	if err != nil {
+		t.Fatalf("Expected 200 OK failed operation for partition conflict, got HTTP err=%v", err)
+	}
+	if conflictOp.Status != opStatusDone || conflictOp.Error == nil || len(conflictOp.Error.Errors) == 0 ||
+		conflictOp.Error.Errors[0].Code != invalidArgumentErrorCode {
+		t.Fatalf("Expected DONE op with INVALID_ARGUMENT for partition conflict, got %+v", conflictOp)
+	}
+}
+
+func testAirGetAndHealthInjection(t *testing.T, env *airTestEnv) {
+	// 5. GET echoes resource metadata, uses exact name lookup, and overlays injected health cleanly.
+	icSvc := env.previewSvc.AcceleratorInterconnects
+	gotIC, err := icSvc.Get(testProject, testZone, env.interconnectName).Do()
+	if err != nil {
+		t.Fatalf("GetAcceleratorInterconnect failed: %v", err)
+	}
+	if gotIC.Status == nil || gotIC.Status.State != activeState || gotIC.Status.StateDetails != nil {
+		t.Fatalf("Expected ACTIVE with nil StateDetails, got %+v", gotIC.Status)
+	}
+	if gotIC.Description != "slice-uid-1234" || gotIC.ReactivationMode != "MANUAL" ||
+		gotIC.Labels["env"] != "test" || gotIC.Annotations["a"] != "b" {
+		t.Fatalf("Expected metadata echoed on GET, got %+v", gotIC)
+	}
+	if gotIC.Params != nil {
+		t.Fatalf("Expected input-only Params to be omitted on GET, got %+v", gotIC.Params)
+	}
+
+	// Exact name lookup: prefix "air-slice" must return 404, NOT match "air-slice-testhash".
+	prefixURL := fmt.Sprintf("%s/projects/%s/zones/%s/acceleratorInterconnects/%s",
+		env.server.URL, testProject, testZone, env.sliceName)
+	prefixResp, err := env.server.Client().Get(prefixURL)
+	if err != nil || prefixResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("Expected 404 for prefix lookup %q, got err=%v status=%v",
+			env.sliceName, err, prefixResp.StatusCode)
+	}
+	_ = prefixResp.Body.Close()
+
+	// Inject ACTIVE_DEGRADED -> StateDetails must remain nil (no spurious error).
+	env.postJSON(t, injectInterconnectHealthPath, fmt.Sprintf(
+		`{"sliceName":"%s","acceleratorTopologyState":"ACTIVE_DEGRADED"}`, env.sliceName))
+	gotDeg, err := icSvc.Get(testProject, testZone, env.interconnectName).Do()
+	if err != nil {
+		t.Fatalf("GET after ACTIVE_DEGRADED failed: %v", err)
+	}
+	if gotDeg.Status == nil || gotDeg.Status.State != string(MMIGHealthStatusActiveDegraded) ||
+		gotDeg.Status.StateDetails != nil {
+		t.Fatalf("Expected ACTIVE_DEGRADED with nil StateDetails, got %+v", gotDeg.Status)
+	}
+
+	// Inject FAILED -> StateDetails.Error.Errors populated.
+	env.postJSON(t, injectInterconnectHealthPath, fmt.Sprintf(
+		`{"sliceName":"%s","acceleratorTopologyState":"FAILED","errorMessage":"optical link down"}`,
+		env.sliceName))
+	gotFailed, err := icSvc.Get(testProject, testZone, env.interconnectName).Do()
+	if err != nil {
+		t.Fatalf("GET after FAILED failed: %v", err)
+	}
+	if gotFailed.Status == nil || gotFailed.Status.State != string(MMIGHealthStatusFailed) ||
+		gotFailed.Status.StateDetails == nil || gotFailed.Status.StateDetails.Error == nil ||
+		len(gotFailed.Status.StateDetails.Error.Errors) != 1 ||
+		gotFailed.Status.StateDetails.Error.Errors[0].Code != injectedErrorCode ||
+		gotFailed.Status.StateDetails.Error.Errors[0].Message != "optical link down" {
+		t.Fatalf("Expected FAILED with StateDetails error, got %+v", gotFailed.Status)
+	}
+
+	// Clearing via /inject/clear restores ACTIVE (overlay only, never mutated stored Status).
+	env.postJSON(t, "/inject/clear", fmt.Sprintf(`{"sliceName":"%s","clearMmigHealth":true}`, env.sliceName))
+	gotRecovered, err := icSvc.Get(testProject, testZone, env.interconnectName).Do()
+	if err != nil {
+		t.Fatalf("GET after /inject/clear failed: %v", err)
+	}
+	if gotRecovered.Status == nil || gotRecovered.Status.State != activeState ||
+		gotRecovered.Status.StateDetails != nil {
+		t.Fatalf("Expected ACTIVE after /inject/clear, got %+v", gotRecovered.Status)
+	}
+}
+
+func testAirDeleteRetentionAndOpStatus(t *testing.T, env *airTestEnv) {
+	// 6. Delete retention via delete-scoped op-deleteinterconnect-<slice> = RUNNING:
+	//    - GET before DELETE still returns ACTIVE (no pre-delete DEACTIVATING race).
+	//    - DELETE returns RUNNING op and retains resource in DEACTIVATING.
+	//    - Polling the delete op returns RUNNING while active, DONE after clear.
+	//    - Clearing via DELETE /inject/op-status makes next GET finalize deletion -> 404 & release partitions!
+	icSvc := env.previewSvc.AcceleratorInterconnects
+	env.postJSON(t, "/inject/op-status", fmt.Sprintf(`{"sliceName":"%s","key":"%s%s","status":"RUNNING"}`,
+		env.sliceName, OpPrefixDeleteInterconnect, env.sliceName))
+
+	gotBeforeDel, err := icSvc.Get(testProject, testZone, env.interconnectName).Do()
+	if err != nil || gotBeforeDel.Status == nil || gotBeforeDel.Status.State != activeState {
+		t.Fatalf("Expected ACTIVE before DELETE with delete-op injection, got err=%v status=%+v",
+			err, gotBeforeDel)
+	}
+
+	delOp, err := icSvc.Delete(testProject, testZone, env.interconnectName).RequestId("del-1").Do()
+	if err != nil || delOp.Status != opStatusRunning {
+		t.Fatalf("Expected RUNNING delete op, got err=%v op=%+v", err, delOp)
+	}
+
+	// Poll delete op while injection active -> RUNNING.
+	if polledOp := env.pollOp(t, delOp.Name); polledOp.Status != opStatusRunning {
+		t.Fatalf("Expected polled delete op RUNNING, got %+v", polledOp)
+	}
+
+	gotDeact, err := icSvc.Get(testProject, testZone, env.interconnectName).Do()
+	if err != nil || gotDeact.Status == nil ||
+		gotDeact.Status.State != string(MMIGHealthStatusDeactivating) {
+		t.Fatalf("Expected DEACTIVATING during delete retention, got err=%v ic=%+v", err, gotDeact)
+	}
+
+	// Clear delete op injection -> next GET finalizes deletion (404) and releases partitions!
+	env.deleteJSON(t, "/inject/op-status", fmt.Sprintf(`{"sliceName":"%s","key":"%s%s"}`,
+		env.sliceName, OpPrefixDeleteInterconnect, env.sliceName))
+
+	getURL := env.getURL()
+	getAfterClearResp, err := env.server.Client().Get(getURL)
+	if err != nil || getAfterClearResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("Expected 404 after clearing delete retention, got err=%v status=%v",
+			err, getAfterClearResp.StatusCode)
+	}
+	_ = getAfterClearResp.Body.Close()
+
+	// Partition is back to FREE after deferred delete completes.
+	qfAfterDel, err := icSvc.QueryFormability(
+		testProject, testZone,
+		&previewcompute.QueryFormabilityRequest{Subblocks: []string{env.subblockURL}},
+	).Do()
+	if err != nil || len(qfAfterDel.Items) != 1 ||
+		qfAfterDel.Items[0].Status.UsageState != usageStateFree {
+		t.Fatalf("Expected partition FREE after delete, got err=%v items=%+v", err, qfAfterDel)
+	}
+
+	// 7. Insert op-status RUNNING skips creating resource, and polling tracks injection clear -> DONE.
+	env.postJSON(t, "/inject/op-status", fmt.Sprintf(`{"sliceName":"%s","key":"%s%s","status":"RUNNING"}`,
+		env.sliceName, OpPrefixInsertInterconnect, env.sliceName))
+	runInsOp, err := icSvc.Insert(testProject, testZone, env.insertReq).RequestId("req-run").Do()
+	if err != nil || runInsOp.Status != opStatusRunning {
+		t.Fatalf("Expected RUNNING insert op, got err=%v op=%+v", err, runInsOp)
+	}
+	getNotCreatedResp, err := env.server.Client().Get(getURL)
+	if err != nil || getNotCreatedResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("Expected 404 while insert op is RUNNING, got err=%v status=%v",
+			err, getNotCreatedResp.StatusCode)
+	}
+	_ = getNotCreatedResp.Body.Close()
+	env.deleteJSON(t, "/inject/op-status", fmt.Sprintf(`{"sliceName":"%s","key":"%s%s"}`,
+		env.sliceName, OpPrefixInsertInterconnect, env.sliceName))
+	if polledInsOp := env.pollOp(t, runInsOp.Name); polledInsOp.Status != opStatusDone {
+		t.Fatalf("Expected polled insert op DONE after clear, got %+v", polledInsOp)
+	}
+
+	// 8. Plain insert + plain delete (no retention injection) -> immediate 404 and partition released.
+	if _, err := icSvc.Insert(testProject, testZone, env.insertReq).RequestId("req-plain").Do(); err != nil {
+		t.Fatalf("Plain insert failed: %v", err)
+	}
+	if _, err := icSvc.Delete(testProject, testZone, env.interconnectName).RequestId("del-plain").Do(); err != nil {
+		t.Fatalf("Plain delete failed: %v", err)
+	}
+	getPlainDelResp, err := env.server.Client().Get(getURL)
+	if err != nil || getPlainDelResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("Expected 404 after plain delete, got err=%v status=%v", err, getPlainDelResp.StatusCode)
+	}
+	_ = getPlainDelResp.Body.Close()
+}
+
+func testAirErrorAndTimeoutInjection(t *testing.T, env *airTestEnv) {
+	// 9. HTTP error injection for Insert/Get/Delete/QueryFormability.
+	icSvc := env.previewSvc.AcceleratorInterconnects
+	insertURL := fmt.Sprintf("%s/projects/%s/zones/%s/acceleratorInterconnects?requestId=req-other",
+		env.server.URL, testProject, testZone)
+	sameNameBody, _ := json.Marshal(env.insertReq)
+	getURL := env.getURL()
+
+	clearHTTPErr := func(step InjectedOperationStep) {
+		env.deleteJSON(t, "/inject/http-error",
+			fmt.Sprintf(`{"sliceName":"%s","key":"%s"}`, env.sliceName, step))
+	}
+
+	env.postJSON(t, "/inject/http-error", fmt.Sprintf(
+		`{"sliceName":"%s","key":"%s","code":503,"message":"air unavailable"}`,
+		env.sliceName, InsertAcceleratorInterconnect))
+	errResp, err := env.server.Client().Post(insertURL, "application/json", bytes.NewReader(sameNameBody))
+	if err != nil || errResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("Expected 503 for injected InsertAcceleratorInterconnect, got err=%v status=%v",
+			err, errResp.StatusCode)
+	}
+	_ = errResp.Body.Close()
+	clearHTTPErr(InsertAcceleratorInterconnect)
+
+	if _, err := icSvc.Insert(testProject, testZone, env.insertReq).RequestId("req-inj").Do(); err != nil {
+		t.Fatalf("Insert before GET/DELETE error tests failed: %v", err)
+	}
+	env.postJSON(t, "/inject/http-error", fmt.Sprintf(
+		`{"sliceName":"%s","key":"%s","code":500,"message":"get fail"}`,
+		env.sliceName, GetAcceleratorInterconnect))
+	getErrResp, err := env.server.Client().Get(getURL)
+	if err != nil || getErrResp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("Expected 500 for injected GetAcceleratorInterconnect, got err=%v status=%v",
+			err, getErrResp.StatusCode)
+	}
+	_ = getErrResp.Body.Close()
+	clearHTTPErr(GetAcceleratorInterconnect)
+
+	env.postJSON(t, "/inject/http-error", fmt.Sprintf(
+		`{"sliceName":"%s","key":"%s","code":502,"message":"delete fail"}`,
+		env.sliceName, DeleteAcceleratorInterconnect))
+	delErrReq, _ := http.NewRequest(http.MethodDelete, getURL, nil)
+	delErrResp, err := env.server.Client().Do(delErrReq)
+	if err != nil || delErrResp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("Expected 502 for injected DeleteAcceleratorInterconnect, got err=%v status=%v",
+			err, delErrResp.StatusCode)
+	}
+	_ = delErrResp.Body.Close()
+	clearHTTPErr(DeleteAcceleratorInterconnect)
+
+	// QueryFormability resolves sliceName from /inject/topology-info without needing /inject/mig.
+	env.postJSON(t, "/inject/http-error", fmt.Sprintf(
+		`{"sliceName":"%s","key":"%s","code":503,"message":"qf fail"}`,
+		env.sliceName, QueryFormability))
+	qfErrResp, err := env.server.Client().Post(env.qfURL(), "application/json",
+		strings.NewReader(fmt.Sprintf(`{"subblocks":[%q]}`, env.subblockURL)))
+	if err != nil || qfErrResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("Expected 503 for injected QueryFormability, got err=%v status=%v",
+			err, qfErrResp.StatusCode)
+	}
+	_ = qfErrResp.Body.Close()
+	clearHTTPErr(QueryFormability)
+
+	// 10. Timeout injection for AIR steps (HTTP /inject/timeout for Get; short delays for others).
+	env.postJSON(t, "/inject/timeout", fmt.Sprintf(`{"sliceName":"%s","key":"%s","duration":1}`,
+		env.sliceName, GetAcceleratorInterconnect))
+	start := time.Now()
+	if _, err := icSvc.Get(testProject, testZone, env.interconnectName).Do(); err != nil {
+		t.Fatalf("GET with timeout injection failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 900*time.Millisecond {
+		t.Fatalf("Expected GET with 1s timeout injection to sleep >= 900ms, took %v", elapsed)
+	}
+	env.deleteJSON(t, "/inject/timeout",
+		fmt.Sprintf(`{"sliceName":"%s","key":"%s"}`, env.sliceName, GetAcceleratorInterconnect))
+
+	setShortTimeout := func(step InjectedOperationStep, d time.Duration) {
+		mu.Lock()
+		defer mu.Unlock()
+		if d > 0 {
+			sliceInjections[env.sliceName].StepTimeouts[step] = d
+		} else {
+			delete(sliceInjections[env.sliceName].StepTimeouts, step)
+		}
+	}
+	for _, tc := range []struct {
+		step InjectedOperationStep
+		call func() error
+	}{
+		{
+			step: QueryFormability,
+			call: func() error {
+				_, err := icSvc.QueryFormability(
+					testProject, testZone,
+					&previewcompute.QueryFormabilityRequest{Subblocks: []string{env.subblockURL}},
+				).Do()
+				return err
+			},
+		},
+		{
+			step: DeleteAcceleratorInterconnect,
+			call: func() error {
+				_, err := icSvc.Delete(testProject, testZone, env.interconnectName).Do()
+				return err
+			},
+		},
+		{
+			step: InsertAcceleratorInterconnect,
+			call: func() error {
+				_, err := icSvc.Insert(testProject, testZone, env.insertReq).RequestId("req-to").Do()
+				return err
+			},
+		},
+	} {
+		setShortTimeout(tc.step, 80*time.Millisecond)
+		t0 := time.Now()
+		if err := tc.call(); err != nil {
+			t.Fatalf("%s with timeout injection failed: %v", tc.step, err)
+		}
+		if elapsed := time.Since(t0); elapsed < 70*time.Millisecond {
+			t.Fatalf("Expected %s with 80ms timeout injection to sleep >= 70ms, took %v",
+				tc.step, elapsed)
+		}
+		setShortTimeout(tc.step, 0)
+	}
+}
+
+func TestAcceleratorInterconnectEdgeCases(t *testing.T) {
+	env := newAirTestEnv(t)
+	testAirEagerDeferredDeletion(t, env)
+	testAirOpStatusAndStaleError(t, env)
+	testAirLegacyActivateConflict(t, env)
+	testAirSliceNameMatching(t)
+	testAirTopologyStateMerge(t, env)
+	testAirQueryFormabilityOverridesAndSharedIGM(t, env)
+	testAirListEffectiveState(t, env)
+}
+
+func testAirEagerDeferredDeletion(t *testing.T, env *airTestEnv) {
+	// 1. Eager deferred-deletion finalization across all retention-clearing paths (without needing GET).
+	icSvc := env.previewSvc.AcceleratorInterconnects
+	setDeleteOpStatus := func(s, status string) {
+		env.postJSON(t, "/inject/op-status", fmt.Sprintf(
+			`{"sliceName":%q,"key":%q,"status":%q}`, s, OpPrefixDeleteInterconnect+s, status))
+	}
+	for _, tc := range []struct {
+		name     string
+		setupRet func(slice string)
+		clearRet func(slice string)
+	}{
+		{
+			name:     "delete-op-status",
+			setupRet: func(s string) { setDeleteOpStatus(s, opStatusRunning) },
+			clearRet: func(s string) {
+				env.deleteJSON(t, "/inject/op-status", fmt.Sprintf(
+					`{"sliceName":%q,"key":%q}`, s, OpPrefixDeleteInterconnect+s))
+			},
+		},
+		{
+			name:     "post-op-status-done",
+			setupRet: func(s string) { setDeleteOpStatus(s, opStatusRunning) },
+			clearRet: func(s string) { setDeleteOpStatus(s, opStatusDone) },
+		},
+		{
+			name:     "post-inject-clear",
+			setupRet: func(s string) { setDeleteOpStatus(s, opStatusRunning) },
+			clearRet: func(s string) {
+				env.postJSON(t, "/inject/clear",
+					fmt.Sprintf(`{"sliceName":%q,"clearOpStatuses":true}`, s))
+			},
+		},
+		{
+			name: "overwrite-deactivating-health",
+			setupRet: func(s string) {
+				env.postJSON(t, injectInterconnectHealthPath, fmt.Sprintf(
+					`{"sliceName":%q,"acceleratorTopologyState":"DEACTIVATING"}`, s))
+			},
+			clearRet: func(s string) {
+				env.postJSON(t, injectInterconnectHealthPath, fmt.Sprintf(
+					`{"sliceName":%q,"acceleratorTopologyState":"ACTIVE"}`, s))
+			},
+		},
+	} {
+		t.Run("EagerFinalize_"+tc.name, func(t *testing.T) {
+			s := "eager-" + tc.name
+			icName := s + "-12345678"
+			part := "part-" + tc.name
+			env.postJSON(t, "/inject/topology-info", fmt.Sprintf(
+				`{"sliceName":%q,"igmName":"igm-eager","topologies":`+
+					`{%q:{"acceleratorTopology":"2x2x1","acceleratorTopologyHealth":"HEALTHY"}}}`,
+				s, part))
+			insReq := newSimpleAirInsertReq(icName, "2x2x1", part)
+			if _, err := icSvc.Insert(testProject, testZone, insReq).RequestId("r1-" + tc.name).Do(); err != nil {
+				t.Fatalf("Insert failed: %v", err)
+			}
+			tc.setupRet(s)
+			if _, err := icSvc.Delete(testProject, testZone, icName).Do(); err != nil {
+				t.Fatalf("Delete failed: %v", err)
+			}
+			// Clear retention and immediately re-insert with a new requestId WITHOUT calling GET first.
+			tc.clearRet(s)
+			op, err := icSvc.Insert(testProject, testZone, insReq).RequestId("r2-" + tc.name).Do()
+			if err != nil || op.Error != nil {
+				t.Fatalf("Re-insert immediately after clearing retention failed: err=%v op=%+v", err, op)
+			}
+			if _, err := icSvc.Delete(testProject, testZone, icName).Do(); err != nil {
+				t.Fatalf("Cleanup delete failed: %v", err)
+			}
+		})
+	}
+}
+
+func testAirOpStatusAndStaleError(t *testing.T, env *airTestEnv) {
+	// 2. DONE op-status does not mask stored INVALID_ARGUMENT op, and RUNNING clears stale failed op.
+	icSvc := env.previewSvc.AcceleratorInterconnects
+	env.postJSON(t, "/inject/topology-info",
+		`{"sliceName":"s-owner","igmName":"igm-conflict","topologies":`+
+			`{"p-shared":{"acceleratorTopology":"2x2x1","acceleratorTopologyHealth":"HEALTHY"}}}`)
+	ownerReq := newSimpleAirInsertReq("s-owner-12345678", "2x2x1", "p-shared")
+	if _, err := icSvc.Insert(testProject, testZone, ownerReq).RequestId("own-1").Do(); err != nil {
+		t.Fatalf("Owner insert failed: %v", err)
+	}
+	// Inject DONE op status on s-contender, then insert conflicting partition -> stored failed op must surface on poll.
+	env.postJSON(t, "/inject/op-status",
+		`{"sliceName":"s-contender","key":"op-insertinterconnect-s-contender","status":"DONE"}`)
+	contenderReq := newSimpleAirInsertReq("s-contender-12345678", "2x2x1", "p-shared")
+	failOp, err := icSvc.Insert(testProject, testZone, contenderReq).RequestId("cont-1").Do()
+	if err != nil || failOp.Error == nil {
+		t.Fatalf("Expected INVALID_ARGUMENT op, got err=%v op=%+v", err, failOp)
+	}
+	polledFail := env.pollOp(t, failOp.Name)
+	if polledFail.Error == nil || len(polledFail.Error.Errors) == 0 ||
+		polledFail.Error.Errors[0].Code != invalidArgumentErrorCode {
+		t.Fatalf("Expected stored INVALID_ARGUMENT error on poll even with DONE injection, got %+v",
+			polledFail)
+	}
+	// Now inject RUNNING, insert (must delete stale failed op), then delete RUNNING -> poll returns clean DONE.
+	env.postJSON(t, "/inject/op-status",
+		`{"sliceName":"s-contender","key":"op-insertinterconnect-s-contender","status":"RUNNING"}`)
+	runOp, err := icSvc.Insert(testProject, testZone, contenderReq).RequestId("cont-2").Do()
+	if err != nil || runOp.Status != opStatusRunning {
+		t.Fatalf("Expected RUNNING op, got err=%v op=%+v", err, runOp)
+	}
+	env.deleteJSON(t, "/inject/op-status",
+		`{"sliceName":"s-contender","key":"op-insertinterconnect-s-contender"}`)
+	polledClean := env.pollOp(t, runOp.Name)
+	if polledClean.Status != opStatusDone || polledClean.Error != nil {
+		t.Fatalf("Expected clean DONE op without stale error, got %+v", polledClean)
+	}
+}
+
+func testAirLegacyActivateConflict(t *testing.T, env *airTestEnv) {
+	// 3. Legacy ACTIVATE topology blocks AIR insert with INVALID_ARGUMENT.
+	mu.Lock()
+	gceResources.MigTopologies["igm-legacy"] = map[string]*CustomAcceleratorTopologyInfo{
+		"p-legacy": {
+			AcceleratorTopology: "2x2x1",
+			AcceleratorTopologyState: &AcceleratorTopologyStateStruct{
+				CurrentState: actionActivate,
+				ExternalId:   "legacy-slice-12345678",
+			},
+		},
+	}
+	mu.Unlock()
+	legacyConflictReq := newSimpleAirInsertReq("air-vs-legacy-12345678", "2x2x1", "p-legacy")
+	legacyOp, err := env.previewSvc.AcceleratorInterconnects.
+		Insert(testProject, testZone, legacyConflictReq).RequestId("leg-1").Do()
+	if err != nil || legacyOp.Error == nil || len(legacyOp.Error.Errors) == 0 ||
+		legacyOp.Error.Errors[0].Code != invalidArgumentErrorCode {
+		t.Fatalf("Expected INVALID_ARGUMENT for partition claimed by legacy ACTIVATE, got err=%v op=%+v",
+			err, legacyOp)
+	}
+}
+
+func testAirSliceNameMatching(t *testing.T) {
+	// 4. interconnectBelongsToSlice does not match sibling unhashed slice "air-slice-2" when clearing "air-slice",
+	//    and resolveSliceNameForInterconnect matches exact sliceInjections entry "air-superslice".
+	InitSlice("air-superslice")
+	mu.Lock()
+	defer mu.Unlock()
+	if got := resolveSliceNameForInterconnect("air-superslice", nil); got != "air-superslice" {
+		t.Fatalf("Expected exact match 'air-superslice', got %q", got)
+	}
+	siblingIC := &MockAcceleratorInterconnect{Name: "air-slice-2", SliceName: "air-slice-2"}
+	if interconnectBelongsToSlice("air-slice-2", siblingIC, "air-slice") {
+		t.Fatalf("Expected interconnectBelongsToSlice to return false for sibling slice 'air-slice-2'")
+	}
+}
+
+func testAirTopologyStateMerge(t *testing.T, env *airTestEnv) {
+	// Partial /inject/topology-state overrides merge onto base state instead of dropping
+	// UsageState or AcceleratorInterconnect.
+	queryShared := func() *previewcompute.PartitionFormability {
+		t.Helper()
+		qfResp, err := env.previewSvc.AcceleratorInterconnects.QueryFormability(
+			testProject, testZone,
+			&previewcompute.QueryFormabilityRequest{Subblocks: []string{"igm-conflict"}},
+		).Do()
+		if err != nil {
+			t.Fatalf("QueryFormability failed: %v", err)
+		}
+		for _, it := range qfResp.Items {
+			if it.PartitionId == "p-shared" {
+				return it
+			}
+		}
+		t.Fatalf("Partition p-shared not found in QueryFormability items: %+v", qfResp.Items)
+		return nil
+	}
+	wantRef := fmt.Sprintf("projects/%s/zones/%s/acceleratorInterconnects/s-owner-12345678",
+		testProject, testZone)
+
+	// Error-only override (empty currentState) keeps IN_USE + AcceleratorInterconnect ref.
+	env.postJSON(t, "/inject/topology-state",
+		`{"sliceName":"s-owner","igmName":"igm-conflict","topoId":"p-shared",`+
+			`"state":{"error":{"errors":[{"code":"INTERNAL","message":"boom"}]}}}`)
+	pErr := queryShared()
+	if pErr.Status == nil || pErr.Status.UsageState != usageStateInUse ||
+		pErr.Status.AcceleratorInterconnect != wantRef ||
+		pErr.Status.Error == nil || len(pErr.Status.Error.Errors) != 1 ||
+		pErr.Status.Error.Errors[0].Message != "boom" {
+		t.Fatalf("Expected error-only override to keep IN_USE + ref %q + error, got %+v", wantRef, pErr.Status)
+	}
+
+	// State-only ACTIVE override (empty externalId) preserves AcceleratorInterconnect ref.
+	env.postJSON(t, "/inject/topology-state",
+		`{"sliceName":"s-owner","igmName":"igm-conflict","topoId":"p-shared",`+
+			`"state":{"currentState":"ACTIVE"}}`)
+	pAct := queryShared()
+	if pAct.Status == nil || pAct.Status.UsageState != usageStateInUse ||
+		pAct.Status.AcceleratorInterconnect != wantRef {
+		t.Fatalf("Expected state-only ACTIVE override to preserve ref %q, got %+v", wantRef, pAct.Status)
+	}
+}
+
+func testAirQueryFormabilityOverridesAndSharedIGM(t *testing.T, env *airTestEnv) {
+	// 5. QueryFormability honors /inject/topology-state override (INACTIVE -> FREE even when claimed),
+	//    per-partition /inject/topo-health[topoID] over another slice's IGM-level override,
+	//    and injections on a second slice sharing the same IGM.
+	env.postJSON(t, "/inject/topology-info",
+		`{"sliceName":"shared-b","igmName":"igm-conflict","topologies":`+
+			`{"p-shared-b":{"acceleratorTopology":"2x2x1","acceleratorTopologyHealth":"HEALTHY"}}}`)
+	env.postJSON(t, "/inject/topology-state",
+		`{"sliceName":"s-owner","igmName":"igm-conflict","topoId":"p-shared",`+
+			`"state":{"currentState":"INACTIVE"}}`)
+	// IGM-level override on s-owner must NOT shadow shared-b's per-partition override on p-shared-b.
+	env.postJSON(t, "/inject/topo-health",
+		`{"sliceName":"s-owner","key":"igm-conflict","status":"UNHEALTHY"}`)
+	env.postJSON(t, "/inject/topo-health",
+		`{"sliceName":"shared-b","key":"p-shared-b","status":"DEGRADED"}`)
+
+	qfResp, err := env.previewSvc.AcceleratorInterconnects.QueryFormability(
+		testProject, testZone,
+		&previewcompute.QueryFormabilityRequest{Subblocks: []string{"igm-conflict"}},
+	).Do()
+	if err != nil {
+		t.Fatalf("QueryFormability failed: %v", err)
+	}
+	byPart := map[string]*previewcompute.PartitionFormability{}
+	for _, it := range qfResp.Items {
+		byPart[it.PartitionId] = it
+	}
+	if p := byPart["p-shared"]; p == nil || p.Status == nil || p.Status.UsageState != usageStateFree ||
+		p.Status.InfrastructureHealth != "UNHEALTHY" {
+		t.Fatalf("Expected INACTIVE->FREE and IGM-level UNHEALTHY on p-shared, got %+v", p)
+	}
+	if p := byPart["p-shared-b"]; p == nil || p.Status == nil ||
+		p.Status.InfrastructureHealth != "DEGRADED" {
+		t.Fatalf("Expected per-partition topo-health DEGRADED on p-shared-b, got %+v", p)
+	}
+
+	// HTTP error injected on second slice "shared-b" sharing "igm-conflict" must trigger QueryFormability error.
+	env.postJSON(t, "/inject/http-error",
+		`{"sliceName":"shared-b","key":"QueryFormability","code":503,"message":"shared-b fail"}`)
+	qfErrResp, err := env.server.Client().Post(env.qfURL(), "application/json",
+		strings.NewReader(`{"subblocks":["igm-conflict"]}`))
+	if err != nil || qfErrResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("Expected 503 for QueryFormability error on shared-b, got err=%v status=%v",
+			err, qfErrResp.StatusCode)
+	}
+	_ = qfErrResp.Body.Close()
+}
+
+func testAirListEffectiveState(t *testing.T, env *airTestEnv) {
+	// 6. LIST applies /inject/interconnect-health overlays and DeformationIntent DEACTIVATING
+	//    identically to GET.
+	listState := func(name string) string {
+		t.Helper()
+		listURL := fmt.Sprintf("%s/projects/%s/zones/%s/acceleratorInterconnects",
+			env.server.URL, testProject, testZone)
+		resp, err := env.server.Client().Get(listURL)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("LIST acceleratorInterconnects failed: err=%v status=%v", err, resp.StatusCode)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var body struct {
+			Items []*MockAcceleratorInterconnect `json:"items"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			t.Fatalf("Decode LIST response: %v", err)
+		}
+		for _, item := range body.Items {
+			if item != nil && item.Name == name && item.Status != nil {
+				return item.Status.State
+			}
+		}
+		return ""
+	}
+
+	const ownerSlice = "s-owner"
+	const ownerIC = "s-owner-12345678"
+	env.postJSON(t, injectInterconnectHealthPath, fmt.Sprintf(
+		`{"sliceName":%q,"acceleratorTopologyState":"ACTIVE_DEGRADED"}`, ownerSlice))
+	if got := listState(ownerIC); got != string(MMIGHealthStatusActiveDegraded) {
+		t.Fatalf("Expected LIST to report ACTIVE_DEGRADED overlay, got %q", got)
+	}
+	env.deleteJSON(t, injectInterconnectHealthPath, fmt.Sprintf(`{"sliceName":%q}`, ownerSlice))
+
+	env.postJSON(t, "/inject/op-status", fmt.Sprintf(
+		`{"sliceName":%q,"key":%q,"status":"RUNNING"}`, ownerSlice, OpPrefixDeleteInterconnect+ownerSlice))
+	if _, err := env.previewSvc.AcceleratorInterconnects.Delete(testProject, testZone, ownerIC).Do(); err != nil {
+		t.Fatalf("Delete s-owner interconnect failed: %v", err)
+	}
+	if got := listState(ownerIC); got != string(MMIGHealthStatusDeactivating) {
+		t.Fatalf("Expected LIST to report DEACTIVATING during delete retention, got %q", got)
+	}
+	env.deleteJSON(t, "/inject/op-status", fmt.Sprintf(
+		`{"sliceName":%q,"key":%q}`, ownerSlice, OpPrefixDeleteInterconnect+ownerSlice))
+	if got := listState(ownerIC); got != "" {
+		t.Fatalf("Expected LIST to omit finalized interconnect after retention clear, got %q", got)
 	}
 }

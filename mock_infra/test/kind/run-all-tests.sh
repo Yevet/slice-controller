@@ -87,4 +87,10 @@ echo "=================================================="
 "$SCRIPT_DIR/test-kind-subslice-deletion.sh"
 
 echo ""
+echo "=================================================="
+echo "    Running test-kind-air-happy-path.sh"
+echo "=================================================="
+"$SCRIPT_DIR/test-kind-air-happy-path.sh"
+
+echo ""
 echo "✅ All Mock GCE Kind tests passed successfully!"

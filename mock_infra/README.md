@@ -82,6 +82,10 @@ This is the first call you must make for any test. It creates the data structure
     * `AttachMIGToMMIG`
     * `DetachMIGFromMMIG`
     * `GetAvailableTopologies`
+    * `InsertAcceleratorInterconnect` (also honors `CreateMMIG`)
+    * `DeleteAcceleratorInterconnect` (also honors `DeleteMMIG`)
+    * `GetAcceleratorInterconnect` (also honors `GetMMIG`)
+    * `QueryFormability` (also honors `GetAvailableTopologies`)
 * **Example (Inject):**
     ```bash
     curl -X POST -H "Content-Type: application/json" \
@@ -117,6 +121,10 @@ This is the first call you must make for any test. It creates the data structure
     * `AttachMIGToMMIG`
     * `DetachMIGFromMMIG`
     * `GetAvailableTopologies`
+    * `InsertAcceleratorInterconnect` (also honors `CreateMMIG`)
+    * `DeleteAcceleratorInterconnect` (also honors `DeleteMMIG`)
+    * `GetAcceleratorInterconnect` (also honors `GetMMIG`)
+    * `QueryFormability` (also honors `GetAvailableTopologies`)
 * **Example (Inject):**
     ```bash
     curl -X POST -H "Content-Type: application/json" \
@@ -150,9 +158,13 @@ This is the first call you must make for any test. It creates the data structure
         * `op-deletemmig-`
         * `op-attachmigs-`
         * `op-detachmigs-`
+        * `op-insertinterconnect-`
+        * `op-deleteinterconnect-`
 
 > [!NOTE]
 > When an operation (`op-attachmigs-` or `op-detachmigs-`) transitions from `RUNNING` to `DONE` via injection, the mock server automatically applies the corresponding infrastructure changes (attaching or detaching the MIG from the MMIG in the simulated state).
+>
+> For AIR (`op-insertinterconnect-`), injecting a non-`DONE` status (e.g., `RUNNING`) mirrors `op-createmmig-` and skips creating the `AcceleratorInterconnect` resource (so a subsequent `GET` returns `404` even after clearing the injection). Use this for testing insert-rollback or deletion-during-insert flows; to simulate slow AIR formation while the resource exists, inject `ACTIVATING` via `POST /inject/interconnect-health` instead.
 * **Example (Inject):**
     ```bash
     curl -X POST -H "Content-Type: application/json" \
@@ -166,10 +178,10 @@ This is the first call you must make for any test. It creates the data structure
       http://localhost:8080/inject/op-status
     ```
 
-### 5. Inject MMIG Health Status
+### 5. Inject MMIG / AcceleratorInterconnect Health Status
 
-* **Endpoint:** `POST /inject/mmig-health`
-* **Purpose:** Controls the health status returned by the `GetMMIG` call.
+* **Endpoint:** `POST /inject/mmig-health` (or `POST /inject/interconnect-health`)
+* **Purpose:** Controls the health status returned by the `GetMMIG` and `GetAcceleratorInterconnect` calls (applied as a `GET` overlay for interconnects).
 * **Body:**
     ```json
     {
@@ -344,6 +356,13 @@ The mock server simulates the following GCE API endpoints. Your client should be
     * `GET /projects/{p}/zones/{z}/instanceGroupManagers/{name}` (Get)
     * `PATCH /projects/{p}/zones/{z}/instanceGroupManagers/{name}` (Attach/Detach from MMIG)
     * `GET /projects/{p}/zones/{z}/instanceGroupManagers/{name}/getAvailableAcceleratorTopologies` (Get Health)
+* **AcceleratorInterconnect (AIR `compute/v1.preview`)**
+    * `POST /projects/{p}/zones/{z}/acceleratorInterconnects` (Insert)
+    * `GET /projects/{p}/zones/{z}/acceleratorInterconnects` (List)
+    * `GET /projects/{p}/zones/{z}/acceleratorInterconnects/{name}` (Get)
+    * `DELETE /projects/{p}/zones/{z}/acceleratorInterconnects/{name}` (Delete)
+    * `POST /projects/{p}/zones/{z}/acceleratorInterconnects:queryFormability` (QueryFormability)
+    * `GET /projects/{p}/zones/{z}/acceleratorInterconnects/{name}/memberInstances` (List Member Instances)
 * **Operations**
     * `GET /projects/{p}/regions/{r}/operations/{name}` (Get)
     * `GET /projects/{p}/zones/{z}/operations/{name}` (Get)
@@ -359,7 +378,7 @@ The recommended way to run tests locally is using Kind. A single Makefile target
 make test-mock-gce-kind
 ```
 
-This executes `mock_infra/test/kind/run-all-tests.sh`, which validates both happy path and failure scenarios automatically.
+This executes `mock_infra/test/kind/run-all-tests.sh`, which validates happy path, failure, update, sub-slice deletion, and AIR (`test-kind-air-happy-path.sh`) scenarios automatically.
 
 ### Manual Testing with Local Cluster
 

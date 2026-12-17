@@ -16,7 +16,9 @@ package gce
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"sort"
@@ -25,15 +27,33 @@ import (
 	"time"
 
 	alphacompute "google.golang.org/api/compute/v0.alpha"
+	previewcompute "google.golang.org/api/compute/v1.preview"
 )
 
 const (
-	resourceTypeMMIG   = "MMIG"
-	resourceTypePolicy = "Policy"
-	opStatusDone       = "DONE"
-	opStatusRunning    = "RUNNING"
-	multiMigs          = "multiMigs"
-	activeState        = "ACTIVE"
+	resourceTypeMMIG             = "MMIG"
+	resourceTypePolicy           = "Policy"
+	opStatusDone                 = "DONE"
+	opStatusRunning              = "RUNNING"
+	multiMigs                    = "multiMigs"
+	activeState                  = "ACTIVE"
+	inactiveState                = "INACTIVE"
+	actionActivate               = "ACTIVATE"
+	usageStateInUse              = "IN_USE"
+	usageStateFree               = "FREE"
+	injectedErrorCode            = "INJECTED_ERROR"
+	invalidArgumentErrorCode     = "INVALID_ARGUMENT"
+	injectInterconnectHealthPath = "/inject/interconnect-health"
+	airInstanceStateRunning      = "RUNNING"
+	airInstanceStateNotReady     = "NOT_READY"
+)
+
+type (
+	airInterconnectStatus = previewcompute.AcceleratorInterconnectAcceleratorInterconnectStatus
+	// Generated compute/v1.preview type names exceed 120 chars.
+	airStateDetails          = previewcompute.AcceleratorInterconnectAcceleratorInterconnectStatusAcceleratorInterconnectStateDetails            //nolint:lll
+	airStateDetailsError     = previewcompute.AcceleratorInterconnectAcceleratorInterconnectStatusAcceleratorInterconnectStateDetailsError       //nolint:lll
+	airStateDetailsErrorItem = previewcompute.AcceleratorInterconnectAcceleratorInterconnectStatusAcceleratorInterconnectStateDetailsErrorErrors //nolint:lll
 )
 
 // HttpError represents a simulated HTTP error for injection.
@@ -81,6 +101,7 @@ type CustomAcceleratorTopologyInfo struct {
 	AcceleratorTopologyState  *AcceleratorTopologyStateStruct `json:"acceleratorTopologyState,omitempty"`
 	Parent                    string                          `json:"parent,omitempty"`
 	RequestId                 string                          `json:"requestId,omitempty"`
+	SliceName                 string                          `json:"-"`
 }
 
 // MockMMIG is the internal representation of a MultiMig resource.
@@ -102,6 +123,24 @@ type MockMIG struct {
 	Raw         *alphacompute.InstanceGroupManager
 }
 
+// MockAcceleratorInterconnect is the internal representation of a GCE AcceleratorInterconnect resource.
+type MockAcceleratorInterconnect struct {
+	Name                string                 `json:"name,omitempty"`
+	Description         string                 `json:"description,omitempty"`
+	Zone                string                 `json:"zone,omitempty"`
+	SelfLink            string                 `json:"selfLink,omitempty"`
+	CreationTimestamp   string                 `json:"creationTimestamp,omitempty"`
+	AcceleratorTopology string                 `json:"acceleratorTopology,omitempty"`
+	ReactivationMode    string                 `json:"reactivationMode,omitempty"`
+	Labels              map[string]string      `json:"labels,omitempty"`
+	Annotations         map[string]string      `json:"annotations,omitempty"`
+	Status              *airInterconnectStatus `json:"status,omitempty"`
+	PartitionIds        []string               `json:"-"`
+	RequestId           string                 `json:"-"`
+	SliceName           string                 `json:"-"`
+	DeformationIntent   bool                   `json:"-"`
+}
+
 // GCEResources holds all GCE resources tracked by the mock server.
 type GCEResources struct {
 	Policies      map[string]*alphacompute.ResourcePolicy
@@ -109,6 +148,7 @@ type GCEResources struct {
 	Mmigs         map[string]*MockMMIG
 	Migs          map[string]*MockMIG
 	MigTopologies map[string]map[string]*CustomAcceleratorTopologyInfo // Key: IGM Name, Inner Key: Topo ID
+	Interconnects map[string]*MockAcceleratorInterconnect
 }
 
 // SliceInjections holds all injection controls for a single slice.
@@ -132,6 +172,7 @@ var gceResources = &GCEResources{
 	Migs:          make(map[string]*MockMIG),
 	Operations:    make(map[string]*alphacompute.Operation),
 	MigTopologies: make(map[string]map[string]*CustomAcceleratorTopologyInfo),
+	Interconnects: make(map[string]*MockAcceleratorInterconnect),
 }
 
 // Maps slice names to their respective injection controls.
@@ -162,6 +203,8 @@ func init() {
 	qpsCounters["GetMMIG"] = &QPSStats{}
 	qpsCounters["GetAvailableAcceleratorTopologies"] = &QPSStats{}
 	qpsCounters["ListMultiMigMembers"] = &QPSStats{}
+	qpsCounters["GetAcceleratorInterconnect"] = &QPSStats{}
+	qpsCounters["QueryFormability"] = &QPSStats{}
 }
 
 // InitSlice initializes the maps for a given slice. This should be called
@@ -334,6 +377,10 @@ func handleMmigHealthInjection(w http.ResponseWriter, r *http.Request) {
 			injection.ErrorMessage = "mock gce injected error"
 		}
 
+		resourceKind := "MMIG"
+		if r.URL.Path == injectInterconnectHealthPath {
+			resourceKind = "AcceleratorInterconnect"
+		}
 		mmigName := injection.SliceName + "-testhash"
 		updatedInGlobal := false
 		if mmig, ok := gceResources.Mmigs[mmigName]; ok {
@@ -351,33 +398,51 @@ func handleMmigHealthInjection(w http.ResponseWriter, r *http.Request) {
 			updatedInGlobal = true
 		}
 
+		// Interconnect health is applied as an overlay in handleGetAcceleratorInterconnect
+		// so clearing via DELETE /inject/interconnect-health or POST /inject/clear restores
+		// the stored status cleanly.
+		for name, ic := range gceResources.Interconnects {
+			if ic != nil && interconnectBelongsToSlice(name, ic, injection.SliceName) {
+				updatedInGlobal = true
+			}
+		}
+
 		sliceInjections[injection.SliceName].InjectedMmigHealth[injection.SliceName] = MmigHealthInjection{
 			AcceleratorTopology:      injection.AcceleratorTopology,
 			AcceleratorTopologyState: injection.AcceleratorTopologyState,
 			ErrorMessage:             injection.ErrorMessage,
 		}
+		finalizeDeferredInterconnectDeletions(injection.SliceName)
 
 		if updatedInGlobal {
-			log.Printf("[Mocking GCE] Injected MMIG health for slice '%s' (updated in global resource '%s')",
-				injection.SliceName, mmigName)
+			log.Printf("[Mocking GCE] Injected %s health for slice '%s' (active resource found)",
+				resourceKind, injection.SliceName)
 		} else {
-			log.Printf("[Mocking GCE] Injected MMIG health for slice '%s' (pending, '%s' not found in global)",
-				injection.SliceName, mmigName)
+			log.Printf("[Mocking GCE] Injected %s health for slice '%s' (pending, no active resource yet)",
+				resourceKind, injection.SliceName)
 		}
-		log.Printf("[Mocking GCE] Injected MMIG health for slice '%s': %+v", injection.SliceName, injection)
-		if _, err := fmt.Fprintf(w, "Injected MMIG health for slice %s: %+v\n", injection.SliceName, injection); err != nil {
+		log.Printf("[Mocking GCE] Injected %s health for slice '%s': %+v", resourceKind, injection.SliceName, injection)
+		if _, err := fmt.Fprintf(w, "Injected %s health for slice %s: %+v\n",
+			resourceKind, injection.SliceName, injection); err != nil {
 			log.Printf("[Mocking GCE] Error writing response: %v", err)
 		}
 	case http.MethodDelete:
+		resourceKind := "MMIG"
+		if r.URL.Path == injectInterconnectHealthPath {
+			resourceKind = "AcceleratorInterconnect"
+		}
+		delete(sliceInjections[injection.SliceName].InjectedMmigHealth, injection.SliceName)
 		for name, mmig := range gceResources.Mmigs {
 			if strings.HasPrefix(name, injection.SliceName) && mmig.Raw != nil {
 				mmig.Raw.Status = nil
 				log.Printf("[Mocking GCE] Reset global MMIG '%s' health status to default via prefix match", name)
 			}
 		}
-		delete(sliceInjections[injection.SliceName].InjectedMmigHealth, injection.SliceName)
-		log.Printf("[Mocking GCE] Cleared injected MMIG health for slice '%s' from sliceInjections", injection.SliceName)
-		if _, err := fmt.Fprintf(w, "Cleared injected MMIG health for slice %s\n", injection.SliceName); err != nil {
+		finalizeDeferredInterconnectDeletions(injection.SliceName)
+		log.Printf("[Mocking GCE] Cleared injected %s health for slice '%s' from sliceInjections",
+			resourceKind, injection.SliceName)
+		if _, err := fmt.Fprintf(w, "Cleared injected %s health for slice %s\n",
+			resourceKind, injection.SliceName); err != nil {
 			log.Printf("[Mocking GCE] Error writing response: %v", err)
 		}
 	default:
@@ -762,6 +827,10 @@ func handleOpStatusInjection(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		if injection.Status == opStatusDone {
+			finalizeDeferredInterconnectDeletions(injection.SliceName)
+		}
+
 		log.Printf("[Mocking GCE] Injected global operation status for '%s' (opName: '%s') to '%s'",
 			injection.Key, opName, injection.Status)
 		if _, err := fmt.Fprintf(w, "Injected global operation status for %s to %s\n",
@@ -772,6 +841,7 @@ func handleOpStatusInjection(w http.ResponseWriter, r *http.Request) {
 		opName := fmt.Sprintf("%s/slice/%s", injection.Key, injection.SliceName)
 		delete(gceResources.Operations, opName)
 		delete(sliceInjections[injection.SliceName].InjectedOpStatuses, injection.Key)
+		finalizeDeferredInterconnectDeletions(injection.SliceName)
 		log.Printf("[Mocking GCE] Cleared global and local injected operation status for '%s' (key: '%s')",
 			opName, injection.Key)
 		if _, err := fmt.Fprintf(w, "Cleared global injected operation status for %s\n", opName); err != nil {
@@ -1036,6 +1106,9 @@ func handleClearInjection(w http.ResponseWriter, r *http.Request) {
 			injections.StepTimeouts = make(map[InjectedOperationStep]time.Duration)
 			clearedItems = append(clearedItems, "StepTimeouts")
 		}
+		if reqBody.ClearOpStatuses || reqBody.ClearMmigHealth {
+			finalizeDeferredInterconnectDeletions(reqBody.SliceName)
+		}
 		log.Printf("[Mocking GCE] Cleared specific injections for slice '%s': %v", reqBody.SliceName, clearedItems)
 		if _, err := fmt.Fprintf(w, "Cleared specific injections for slice %s: %v\n",
 			reqBody.SliceName, clearedItems); err != nil {
@@ -1050,6 +1123,7 @@ func handleClearInjection(w http.ResponseWriter, r *http.Request) {
 			InjectedTopoHealth: make(map[string]string),
 			InjectedMmigHealth: make(map[string]MmigHealthInjection),
 		}
+		finalizeDeferredInterconnectDeletions(reqBody.SliceName)
 		log.Printf("[Mocking GCE] Cleared all injections for slice '%s'", reqBody.SliceName)
 		if _, err := fmt.Fprintf(w, "Cleared all injections for slice %s\n", reqBody.SliceName); err != nil {
 			log.Printf("[Mocking GCE] Error writing response: %v", err)
@@ -1091,6 +1165,7 @@ func handleClear(w http.ResponseWriter, r *http.Request) {
 			Migs:          make(map[string]*MockMIG),
 			Operations:    make(map[string]*alphacompute.Operation),
 			MigTopologies: make(map[string]map[string]*CustomAcceleratorTopologyInfo),
+			Interconnects: make(map[string]*MockAcceleratorInterconnect),
 		}
 		clear(sliceInjections)
 		// Reset QPS counters
@@ -1110,13 +1185,15 @@ type policySlice []*alphacompute.ResourcePolicy
 type mmigSlice []*MockMMIG
 type migSlice []*MockMIG
 type operationSlice []*alphacompute.Operation
+type interconnectSlice []*MockAcceleratorInterconnect
 
 // SortedSliceResources holds sorted slices of resources for stable JSON output.
 type SortedSliceResources struct {
-	Policies   policySlice    `json:"Policies"`
-	Mmigs      mmigSlice      `json:"Mmigs"`
-	Migs       migSlice       `json:"Migs"`
-	Operations operationSlice `json:"Operations"`
+	Policies      policySlice       `json:"Policies"`
+	Mmigs         mmigSlice         `json:"Mmigs"`
+	Migs          migSlice          `json:"Migs"`
+	Operations    operationSlice    `json:"Operations"`
+	Interconnects interconnectSlice `json:"Interconnects,omitempty"`
 }
 
 func toSortedResources(resources *GCEResources) *SortedSliceResources {
@@ -1132,6 +1209,9 @@ func toSortedResources(resources *GCEResources) *SortedSliceResources {
 	}
 	for _, v := range resources.Operations {
 		sorted.Operations = append(sorted.Operations, v)
+	}
+	for _, v := range resources.Interconnects {
+		sorted.Interconnects = append(sorted.Interconnects, v)
 	}
 	return sorted
 }
@@ -1168,6 +1248,12 @@ func handleListResources(w http.ResponseWriter, r *http.Request) {
 	})
 	sort.Slice(sortedRes.Operations, func(i, j int) bool {
 		return sortedRes.Operations[i].InsertTime < sortedRes.Operations[j].InsertTime
+	})
+	sort.Slice(sortedRes.Interconnects, func(i, j int) bool {
+		if sortedRes.Interconnects[i].CreationTimestamp != sortedRes.Interconnects[j].CreationTimestamp {
+			return sortedRes.Interconnects[i].CreationTimestamp < sortedRes.Interconnects[j].CreationTimestamp
+		}
+		return sortedRes.Interconnects[i].Name < sortedRes.Interconnects[j].Name
 	})
 	dataToEncode.Resources = sortedRes
 
@@ -2050,6 +2136,30 @@ func handleGetOperation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if strings.HasPrefix(opName, OpPrefixInsertInterconnect) {
+		icName := strings.TrimPrefix(opName, OpPrefixInsertInterconnect)
+		if status, injected := findAirInsertOpStatus(sliceName, icName); injected && status != opStatusDone {
+			fullOpName := fmt.Sprintf("%s/slice/%s", opName, sliceName)
+			region := getResourceFromPath(r.URL.Path, "regions")
+			zone := getResourceFromPath(r.URL.Path, "zones")
+			op := operationDone(fullOpName, "insert", r.URL.Path, r.URL.Path, region, zone)
+			op.Status = status
+			handle(w, r, op)
+			return
+		}
+	} else if strings.HasPrefix(opName, OpPrefixDeleteInterconnect) {
+		icName := strings.TrimPrefix(opName, OpPrefixDeleteInterconnect)
+		if status, injected := findAirDeleteOpStatus(sliceName, icName); injected && status != opStatusDone {
+			fullOpName := fmt.Sprintf("%s/slice/%s", opName, sliceName)
+			region := getResourceFromPath(r.URL.Path, "regions")
+			zone := getResourceFromPath(r.URL.Path, "zones")
+			op := operationDone(fullOpName, "delete", r.URL.Path, r.URL.Path, region, zone)
+			op.Status = status
+			handle(w, r, op)
+			return
+		}
+	}
+
 	op, exists := gceResources.Operations[fmt.Sprintf("%s/slice/%s", opName, sliceName)] //nolint:staticcheck
 	if !exists {
 		// If op is not found, create a generic DONE one to avoid breaking clients
@@ -2563,6 +2673,7 @@ func CreateMux() *http.ServeMux {
 		Migs:          make(map[string]*MockMIG),
 		Operations:    make(map[string]*alphacompute.Operation),
 		MigTopologies: make(map[string]map[string]*CustomAcceleratorTopologyInfo),
+		Interconnects: make(map[string]*MockAcceleratorInterconnect),
 	}
 	clear(sliceInjections)
 	mu.Unlock()
@@ -2578,6 +2689,8 @@ func CreateMux() *http.ServeMux {
 		case strings.HasPrefix(path, "/projects/"):
 			if strings.Contains(path, "/operations/") {
 				handler = handleGetOperation
+			} else if strings.Contains(path, "/acceleratorInterconnects") {
+				handler = acceleratorInterconnectsHandler
 			} else if strings.Contains(path, "/multiMigs") {
 				handler = multiMigsHandler
 			} else if strings.Contains(path, "/resourcePolicies") {
@@ -2585,7 +2698,7 @@ func CreateMux() *http.ServeMux {
 			} else if strings.Contains(path, "/instanceGroupManagers") {
 				handler = instanceGroupManagersHandler
 			}
-		case path == "/inject/mmig-health":
+		case path == "/inject/mmig-health" || path == injectInterconnectHealthPath:
 			handler = handleMmigHealthInjection
 		case path == "/inject/topo-health":
 			handler = handleTopoHealthInjection
@@ -2659,6 +2772,7 @@ func handleTopologyInfoInjection(w http.ResponseWriter, r *http.Request) {
 
 	for id, info := range injection.Topologies {
 		newInfo := info
+		newInfo.SliceName = injection.SliceName
 		gceResources.MigTopologies[injection.IgmName][id] = &newInfo
 	}
 
@@ -2931,4 +3045,855 @@ func cleanupSliceResources(sliceName string) {
 			delete(gceResources.Policies, k)
 		}
 	}
+
+	// 5. Clean up AcceleratorInterconnects
+	for k, ic := range gceResources.Interconnects {
+		if ic == nil || interconnectBelongsToSlice(k, ic, sliceName) {
+			if ic != nil {
+				releaseInterconnectPartitions(ic)
+			}
+			log.Printf("[Mocking GCE] Deleting AcceleratorInterconnect: %s", k)
+			delete(gceResources.Interconnects, k)
+		}
+	}
+}
+
+// sortedSliceInjectionNames returns sliceInjections keys in deterministic sorted order.
+// Assumes mu is held.
+func sortedSliceInjectionNames() []string {
+	names := make([]string, 0, len(sliceInjections))
+	for sn := range sliceInjections {
+		names = append(names, sn)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// resolveFreeMIGSliceName deterministically finds a slice associated with igmName in
+// sliceInjections, prioritizing explicit health/state overrides over InjectedMigs membership.
+// Assumes mu is held.
+func resolveFreeMIGSliceName(igmName string) string {
+	names := sortedSliceInjectionNames()
+	for _, sn := range names {
+		inj := sliceInjections[sn]
+		if _, ok := inj.InjectedTopoHealth[igmName]; ok {
+			log.Printf("[Mocking GCE] Found injected topology health for free MIG '%s' in slice '%s'", igmName, sn)
+			return sn
+		}
+		if len(inj.InjectedTopologyStates[igmName]) > 0 {
+			log.Printf("[Mocking GCE] Found injected topology state for free MIG '%s' in slice '%s'", igmName, sn)
+			return sn
+		}
+	}
+	for _, sn := range names {
+		for _, m := range sliceInjections[sn].InjectedMigs {
+			if m == igmName {
+				log.Printf("[Mocking GCE] Found injected MIG '%s' in slice '%s'", igmName, sn)
+				return sn
+			}
+		}
+	}
+	return ""
+}
+
+// lookupTopologyStateOverride finds a /inject/topology-state override for (igmName, topoID),
+// checking the slice encoded in base.ExternalId first, then sliceName, and finally all
+// sliceInjections in deterministic sorted order so multiple slices sharing an IGM can each
+// override their own topoIDs. Assumes mu is held.
+func lookupTopologyStateOverride(
+	sliceName, igmName, topoID string, base *AcceleratorTopologyStateStruct,
+) *AcceleratorTopologyStateStruct {
+	if base != nil && base.ExternalId != "" {
+		if ownerSlice, ok := getSliceNameFromPolicyName(base.ExternalId); ok {
+			if inj, ok := sliceInjections[ownerSlice]; ok {
+				if st := inj.InjectedTopologyStates[igmName][topoID]; st != nil {
+					return st
+				}
+			}
+		}
+	}
+	if inj, ok := sliceInjections[sliceName]; ok {
+		if st := inj.InjectedTopologyStates[igmName][topoID]; st != nil {
+			return st
+		}
+	}
+	for _, sn := range sortedSliceInjectionNames() {
+		if st := sliceInjections[sn].InjectedTopologyStates[igmName][topoID]; st != nil {
+			return st
+		}
+	}
+	return nil
+}
+
+// isTopologyActive reports whether a stored topology state represents an active allocation
+// (handleConfigureAcceleratorTopologies stores the raw "ACTIVATE" action while injected/read states
+// may use "ACTIVE").
+func isTopologyActive(state *AcceleratorTopologyStateStruct) bool {
+	return state != nil && (state.CurrentState == activeState || state.CurrentState == actionActivate)
+}
+
+// --- AcceleratorInterconnect (AIR) Mock Handlers ---
+
+func interconnectBelongsToSlice(name string, ic *MockAcceleratorInterconnect, sliceName string) bool {
+	if ic != nil && ic.SliceName != "" {
+		return ic.SliceName == sliceName
+	}
+	return name == sliceName || isHashedVersionOf(name, sliceName)
+}
+
+// finalizeDeferredInterconnectDeletions completes deferred deletions for any interconnects
+// belonging to sliceName whose delete retention is no longer active. Caller must hold mu.
+func finalizeDeferredInterconnectDeletions(sliceName string) {
+	for name, ic := range gceResources.Interconnects {
+		if ic != nil && interconnectBelongsToSlice(name, ic, sliceName) &&
+			ic.DeformationIntent && !isDeleteRetentionActive(ic.SliceName, name) {
+			releaseInterconnectPartitions(ic)
+			delete(gceResources.Interconnects, name)
+			log.Printf("[Mocking GCE] Completed deferred deletion for AcceleratorInterconnect '%s'", name)
+		}
+	}
+}
+
+// releaseInterconnectPartitions releases any MigTopologies entries claimed by ic.
+// Caller must hold mu.
+func releaseInterconnectPartitions(ic *MockAcceleratorInterconnect) {
+	if ic == nil {
+		return
+	}
+	for _, topos := range gceResources.MigTopologies {
+		for _, topoInfo := range topos {
+			if topoInfo != nil && topoInfo.AcceleratorTopologyState != nil &&
+				topoInfo.AcceleratorTopologyState.ExternalId == ic.Name {
+				topoInfo.AcceleratorTopologyState.CurrentState = inactiveState
+				topoInfo.AcceleratorTopologyState.ExternalId = ""
+				topoInfo.RequestId = ""
+			}
+		}
+	}
+}
+
+// resolveSliceNameForInterconnect determines the slice name associated with an interconnect.
+// Caller must hold mu.
+func resolveSliceNameForInterconnect(interconnectName string, partitionIDs []string) string {
+	if ic, ok := gceResources.Interconnects[interconnectName]; ok && ic != nil && ic.SliceName != "" {
+		return ic.SliceName
+	}
+	if _, ok := sliceInjections[interconnectName]; ok {
+		return interconnectName
+	}
+	for _, sliceName := range sortedSliceInjectionNames() {
+		if isHashedVersionOf(interconnectName, sliceName) {
+			return sliceName
+		}
+	}
+	if sliceName, found := getSliceNameFromPolicyName(interconnectName); found {
+		return sliceName
+	}
+	for _, pid := range partitionIDs {
+		for igmName, topos := range gceResources.MigTopologies {
+			if info, ok := topos[pid]; ok {
+				if info != nil && info.SliceName != "" {
+					return info.SliceName
+				}
+				if sliceName, err := findSliceForIGM(igmName); err == nil && sliceName != "" {
+					return sliceName
+				}
+			}
+		}
+	}
+	return interconnectName
+}
+
+func extractInsertPartitionIDs(res *previewcompute.AcceleratorInterconnect) []string {
+	if res == nil || res.Params == nil || res.Params.CapacityPool == nil {
+		return nil
+	}
+	return res.Params.CapacityPool.PartitionIds
+}
+
+// findAirInsertOpStatus checks injected op status for InsertAcceleratorInterconnect (and CreateMMIG alias).
+// Caller must hold mu.
+func findAirInsertOpStatus(sliceName, icName string) (string, bool) {
+	if status, injected := findInjectedOpStatus(sliceName, OpPrefixInsertInterconnect, icName); injected {
+		return status, true
+	}
+	return findInjectedOpStatus(sliceName, OpPrefixCreateMMIG, icName)
+}
+
+// findAirDeleteOpStatus checks injected op status for DeleteAcceleratorInterconnect (and DeleteMMIG alias).
+// Caller must hold mu.
+func findAirDeleteOpStatus(sliceName, icName string) (string, bool) {
+	if status, injected := findInjectedOpStatus(sliceName, OpPrefixDeleteInterconnect, icName); injected {
+		return status, true
+	}
+	return findInjectedOpStatus(sliceName, OpPrefixDeleteMMIG, icName)
+}
+
+// isDeleteRetentionActive reports whether an interconnect delete should stay in DEACTIVATING
+// until the retention injection is cleared. Caller must hold mu.
+func isDeleteRetentionActive(sliceName, icName string) bool {
+	if status, injected := findAirDeleteOpStatus(sliceName, icName); injected && status != opStatusDone {
+		return true
+	}
+	if sliceInj, ok := sliceInjections[sliceName]; ok {
+		if healthInj, exists := sliceInj.InjectedMmigHealth[sliceName]; exists &&
+			healthInj.AcceleratorTopologyState == string(MMIGHealthStatusDeactivating) {
+			return true
+		}
+	}
+	return false
+}
+
+func interconnectStatusFromInjection(h MmigHealthInjection) *airInterconnectStatus {
+	s := &airInterconnectStatus{
+		State: h.AcceleratorTopologyState,
+	}
+	if h.AcceleratorTopologyState == string(MMIGHealthStatusFailed) {
+		msg := h.ErrorMessage
+		if msg == "" {
+			msg = "mock gce injected error"
+		}
+		s.StateDetails = &airStateDetails{
+			Timestamp: time.Now().Format(time.RFC3339),
+			Error: &airStateDetailsError{
+				Errors: []*airStateDetailsErrorItem{
+					{
+						Code:    injectedErrorCode,
+						Message: msg,
+					},
+				},
+			},
+		}
+	}
+	return s
+}
+
+// findClaimingInterconnect returns the name of an existing interconnect (other than excludeName)
+// that claims partitionID, or "" if none. Caller must hold mu.
+func findClaimingInterconnect(partitionID, excludeName string) string {
+	for icName, ic := range gceResources.Interconnects {
+		if icName == excludeName || ic == nil {
+			continue
+		}
+		for _, pid := range ic.PartitionIds {
+			if pid == partitionID {
+				return icName
+			}
+		}
+	}
+	return ""
+}
+
+// checkAirPartitionConflicts returns a conflict description if any requested partition is already
+// claimed by another interconnect or active topology, or "" if all are available. Caller must hold mu.
+func checkAirPartitionConflicts(icName string, partitionIDs []string) string {
+	for _, pid := range partitionIDs {
+		if otherName := findClaimingInterconnect(pid, icName); otherName != "" {
+			return fmt.Sprintf("Conflict: partition '%s' is already claimed by AcceleratorInterconnect '%s'", pid, otherName)
+		}
+		for _, topos := range gceResources.MigTopologies {
+			if topoInfo, ok := topos[pid]; ok && topoInfo != nil && topoInfo.AcceleratorTopologyState != nil {
+				if isTopologyActive(topoInfo.AcceleratorTopologyState) &&
+					topoInfo.AcceleratorTopologyState.ExternalId != "" &&
+					topoInfo.AcceleratorTopologyState.ExternalId != icName {
+					return fmt.Sprintf("Conflict: topology '%s' is already claimed by '%s'",
+						pid, topoInfo.AcceleratorTopologyState.ExternalId)
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// claimInterconnectPartitions marks the given partitions as ACTIVE/IN_USE in MigTopologies.
+// Caller must hold mu.
+func claimInterconnectPartitions(icName, requestID string, partitionIDs []string) {
+	for _, pid := range partitionIDs {
+		for _, topos := range gceResources.MigTopologies {
+			if topoInfo, ok := topos[pid]; ok && topoInfo != nil {
+				if topoInfo.AcceleratorTopologyState == nil {
+					topoInfo.AcceleratorTopologyState = &AcceleratorTopologyStateStruct{}
+				}
+				topoInfo.AcceleratorTopologyState.CurrentState = activeState
+				topoInfo.AcceleratorTopologyState.ExternalId = icName
+				topoInfo.RequestId = requestID
+			}
+		}
+	}
+}
+
+func mapInstancesHealthToAIRInstanceState(h InstancesHealth) string {
+	switch string(h) {
+	case "", string(InstancesHealthAllHealthy), airInstanceStateRunning:
+		return airInstanceStateRunning
+	case string(InstancesHealthUnhealthyOrMissing), airInstanceStateNotReady:
+		return airInstanceStateNotReady
+	default:
+		return string(h)
+	}
+}
+
+func acceleratorInterconnectsHandler(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimRight(r.URL.Path, "/")
+	switch {
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/acceleratorInterconnects:queryFormability"):
+		handleQueryFormability(w, r)
+	case r.Method == http.MethodPost && strings.HasSuffix(path, "/acceleratorInterconnects"):
+		handleInsertAcceleratorInterconnect(w, r)
+	case r.Method == http.MethodGet && strings.HasSuffix(path, "/memberInstances"):
+		handleListAcceleratorInterconnectMemberInstances(w, r)
+	case r.Method == http.MethodGet && strings.HasSuffix(path, "/acceleratorInterconnects"):
+		handleListAcceleratorInterconnects(w, r)
+	case r.Method == http.MethodGet:
+		handleGetAcceleratorInterconnect(w, r)
+	case r.Method == http.MethodDelete:
+		handleDeleteAcceleratorInterconnect(w, r)
+	default:
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func sleepAndCheckAirInjections(w http.ResponseWriter, sliceName string, primary, legacy InjectedOperationStep) bool {
+	sleepIfInjectedTimeout(sliceName, primary)
+	sleepIfInjectedTimeout(sliceName, legacy)
+	if shouldInject, failure := shouldReturnInjectedError(sliceName, primary); shouldInject {
+		http.Error(w, failure.Message, failure.Code)
+		return true
+	}
+	if shouldInject, failure := shouldReturnInjectedError(sliceName, legacy); shouldInject {
+		http.Error(w, failure.Message, failure.Code)
+		return true
+	}
+	return false
+}
+
+func handleInsertAcceleratorInterconnect(w http.ResponseWriter, r *http.Request) {
+	mu.Lock()
+	defer mu.Unlock()
+
+	requestId := r.URL.Query().Get("requestId")
+	var req previewcompute.AcceleratorInterconnectsInsertRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Failed to decode request body", http.StatusBadRequest)
+		return
+	}
+	if req.Resource == nil || req.Resource.Name == "" {
+		http.Error(w, "resource.name is required", http.StatusBadRequest)
+		return
+	}
+
+	res := req.Resource
+	partitionIDs := extractInsertPartitionIDs(res)
+	sliceName := resolveSliceNameForInterconnect(res.Name, partitionIDs)
+	zone := getResourceName(getResourceFromPath(r.URL.Path, "zones"))
+	log.Printf("[Mocking GCE] <-- Received InsertAcceleratorInterconnect: name=%s, slice=%s, zone=%s, requestId=%s",
+		res.Name, sliceName, zone, requestId)
+
+	if sleepAndCheckAirInjections(w, sliceName, InsertAcceleratorInterconnect, CreateMMIG) {
+		return
+	}
+
+	opName := fmt.Sprintf("%s%s/slice/%s", OpPrefixInsertInterconnect, res.Name, sliceName)
+	selfLink := fmt.Sprintf("%s/operations/%s", getBasePath(r.URL.Path), opName)
+	targetLink := fmt.Sprintf("%s/%s", strings.TrimRight(r.URL.Path, "/"), res.Name)
+
+	// If an op status other than DONE is injected, mirror handleCreateMMIG: skip creating
+	// the resource and return the op with the injected status (resolved dynamically on poll).
+	// Delete any stale stored op (e.g. an earlier INVALID_ARGUMENT failure) so polling doesn't
+	// surface it once the injection is cleared.
+	if status, injected := findAirInsertOpStatus(sliceName, res.Name); injected && status != opStatusDone {
+		delete(gceResources.Operations, opName)
+		op := operationDone(opName, "insert", selfLink, targetLink, "", zone)
+		op.Status = status
+		handle(w, r, op)
+		return
+	}
+
+	// Same-name check: idempotent replay if requestId matches, otherwise 409 Conflict.
+	if existing, exists := gceResources.Interconnects[res.Name]; exists && existing != nil {
+		if existing.RequestId != "" && requestId != "" && existing.RequestId == requestId {
+			op := operationDone(opName, "insert", selfLink, existing.SelfLink, "", zone)
+			handle(w, r, op)
+			return
+		}
+		http.Error(w, fmt.Sprintf("The resource '%s' already exists", res.Name), http.StatusConflict)
+		return
+	}
+
+	// Partition conflicts fail the insert operation asynchronously with INVALID_ARGUMENT (not 409).
+	if conflictMsg := checkAirPartitionConflicts(res.Name, partitionIDs); conflictMsg != "" {
+		log.Printf("[Mocking GCE] %s", conflictMsg)
+		op := failedOperation(opName, invalidArgumentErrorCode, conflictMsg)
+		op.OperationType = "insert"
+		op.SelfLink = selfLink
+		op.TargetLink = targetLink
+		op.Zone = zone
+		gceResources.Operations[opName] = op
+		handle(w, r, op)
+		return
+	}
+
+	ic := &MockAcceleratorInterconnect{
+		Name:                res.Name,
+		Description:         res.Description,
+		Zone:                zone,
+		SelfLink:            targetLink,
+		CreationTimestamp:   time.Now().Format(time.RFC3339),
+		AcceleratorTopology: res.AcceleratorTopology,
+		ReactivationMode:    res.ReactivationMode,
+		Labels:              res.Labels,
+		Annotations:         res.Annotations,
+		Status: &previewcompute.AcceleratorInterconnectAcceleratorInterconnectStatus{
+			State: activeState,
+		},
+		PartitionIds: append([]string(nil), partitionIDs...),
+		RequestId:    requestId,
+		SliceName:    sliceName,
+	}
+
+	claimInterconnectPartitions(res.Name, requestId, partitionIDs)
+	gceResources.Interconnects[res.Name] = ic
+
+	op := operationDone(opName, "insert", selfLink, ic.SelfLink, "", zone)
+	gceResources.Operations[opName] = op
+	handle(w, r, op)
+}
+
+// effectiveInterconnectResponse returns a response copy of ic with DeformationIntent
+// (DEACTIVATING) and /inject/interconnect-health overlays applied. If a deferred deletion
+// is ready to finalize, it deletes the interconnect and returns ok=false. Caller must hold mu.
+func effectiveInterconnectResponse(ic *MockAcceleratorInterconnect) (MockAcceleratorInterconnect, bool) {
+	if ic == nil {
+		return MockAcceleratorInterconnect{}, false
+	}
+	if ic.DeformationIntent {
+		if !isDeleteRetentionActive(ic.SliceName, ic.Name) {
+			releaseInterconnectPartitions(ic)
+			delete(gceResources.Interconnects, ic.Name)
+			return MockAcceleratorInterconnect{}, false
+		}
+		resp := *ic
+		resp.Status = &airInterconnectStatus{
+			State: string(MMIGHealthStatusDeactivating),
+		}
+		return resp, true
+	}
+	resp := *ic
+	if sliceInj, ok := sliceInjections[ic.SliceName]; ok {
+		if healthInj, exists := sliceInj.InjectedMmigHealth[ic.SliceName]; exists &&
+			healthInj.AcceleratorTopologyState != "" {
+			resp.Status = interconnectStatusFromInjection(healthInj)
+		}
+	}
+	return resp, true
+}
+
+func handleGetAcceleratorInterconnect(w http.ResponseWriter, r *http.Request) {
+	mu.Lock()
+	defer mu.Unlock()
+	recordQPS("GetAcceleratorInterconnect")
+
+	interconnectName := getResourceName(strings.TrimRight(r.URL.Path, "/"))
+	sliceName := resolveSliceNameForInterconnect(interconnectName, nil)
+
+	if sleepAndCheckAirInjections(w, sliceName, GetAcceleratorInterconnect, GetMMIG) {
+		return
+	}
+
+	// Re-read after any timeout sleep (which releases mu).
+	resp, ok := effectiveInterconnectResponse(gceResources.Interconnects[interconnectName])
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	handle(w, r, &resp)
+}
+
+func handleDeleteAcceleratorInterconnect(w http.ResponseWriter, r *http.Request) {
+	mu.Lock()
+	defer mu.Unlock()
+
+	interconnectName := getResourceName(strings.TrimRight(r.URL.Path, "/"))
+	zone := getResourceName(getResourceFromPath(r.URL.Path, "zones"))
+	sliceName := resolveSliceNameForInterconnect(interconnectName, nil)
+
+	if sleepAndCheckAirInjections(w, sliceName, DeleteAcceleratorInterconnect, DeleteMMIG) {
+		return
+	}
+
+	// Re-read after any timeout sleep (which releases mu).
+	ic := gceResources.Interconnects[interconnectName]
+	if ic == nil {
+		http.NotFound(w, r)
+		return
+	}
+	if ic.SliceName != "" {
+		sliceName = ic.SliceName
+	}
+
+	opName := fmt.Sprintf("%s%s/slice/%s", OpPrefixDeleteInterconnect, interconnectName, sliceName)
+	selfLink := fmt.Sprintf("%s/operations/%s", getBasePath(getBasePath(r.URL.Path)), opName)
+	op := operationDone(opName, "delete", selfLink, r.URL.Path, "", zone)
+
+	if isDeleteRetentionActive(sliceName, interconnectName) {
+		ic.DeformationIntent = true
+		if status, injected := findAirDeleteOpStatus(sliceName, interconnectName); injected && status != opStatusDone {
+			op.Status = status
+		}
+		log.Printf("[Mocking GCE] Retaining AcceleratorInterconnect '%s' in DEACTIVATING state "+
+			"until retention injection is cleared", interconnectName)
+		handle(w, r, op)
+		return
+	}
+
+	releaseInterconnectPartitions(ic)
+	delete(gceResources.Interconnects, interconnectName)
+	gceResources.Operations[opName] = op
+	handle(w, r, op)
+}
+
+// handleListAcceleratorInterconnects is a stub for listing zonal AcceleratorInterconnects
+// (not currently called by the controller).
+func handleListAcceleratorInterconnects(w http.ResponseWriter, r *http.Request) {
+	mu.Lock()
+	defer mu.Unlock()
+
+	zone := getResourceName(getResourceFromPath(r.URL.Path, "zones"))
+	items := make([]*MockAcceleratorInterconnect, 0)
+	for _, ic := range gceResources.Interconnects {
+		if ic == nil {
+			continue
+		}
+		if zone != "" && ic.Zone != "" && ic.Zone != zone && getResourceName(ic.Zone) != zone {
+			continue
+		}
+		resp, ok := effectiveInterconnectResponse(ic)
+		if !ok {
+			continue
+		}
+		items = append(items, &resp)
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].Name < items[j].Name
+	})
+	handle(w, r, map[string]any{"items": items})
+}
+
+// matchIGMsForSubblock returns all IGMs in MigTopologies matching the given subblock string
+// (either full resource URL or trailing resource name). Caller must hold mu.
+func matchIGMsForSubblock(subblock string) []string {
+	shortSB := getResourceName(subblock)
+	var matched []string
+	for igmName, topos := range gceResources.MigTopologies {
+		if subblock == igmName || shortSB == igmName {
+			matched = append(matched, igmName)
+			continue
+		}
+		if mig, ok := gceResources.Migs[igmName]; ok && mig != nil && mig.PartitionID != "" &&
+			(subblock == mig.PartitionID || shortSB == mig.PartitionID) {
+			matched = append(matched, igmName)
+			continue
+		}
+		for topoID, info := range topos {
+			if subblock == topoID || shortSB == topoID ||
+				(info != nil && info.Parent != "" && (subblock == info.Parent || shortSB == info.Parent)) {
+				matched = append(matched, igmName)
+				break
+			}
+		}
+	}
+	sort.Strings(matched)
+	return matched
+}
+
+// slicesForIGM returns all slices associated with igmName in deterministic sorted order,
+// checking MMIG attachments, InjectedMigs, topology-info SliceNames, claiming interconnects,
+// and free-MIG injections so QueryFormability honors injections even without /inject/mig and
+// across multiple slices sharing an IGM. Caller must hold mu.
+func slicesForIGM(igmName string) []string {
+	seen := make(map[string]bool)
+	add := func(sn string) {
+		if sn != "" {
+			seen[sn] = true
+		}
+	}
+	if sn, err := findSliceForIGM(igmName); err == nil {
+		add(sn)
+	}
+	add(resolveFreeMIGSliceName(igmName))
+	for _, sn := range sortedSliceInjectionNames() {
+		inj := sliceInjections[sn]
+		for _, m := range inj.InjectedMigs {
+			if m == igmName {
+				add(sn)
+				break
+			}
+		}
+		if _, ok := inj.InjectedTopoHealth[igmName]; ok {
+			add(sn)
+		}
+		if len(inj.InjectedTopologyStates[igmName]) > 0 {
+			add(sn)
+		}
+	}
+	for topoID, info := range gceResources.MigTopologies[igmName] {
+		if info != nil {
+			add(info.SliceName)
+		}
+		if icName := findClaimingInterconnect(topoID, ""); icName != "" {
+			if ic := gceResources.Interconnects[icName]; ic != nil {
+				add(ic.SliceName)
+			}
+		}
+	}
+	slicesList := make([]string, 0, len(seen))
+	for sn := range seen {
+		slicesList = append(slicesList, sn)
+	}
+	sort.Strings(slicesList)
+	return slicesList
+}
+
+// lookupTopoHealthOverride resolves /inject/topo-health for (igmName, topoID), prioritizing
+// per-partition overrides over IGM-level overrides across sliceName and all sliceInjections
+// in deterministic sorted order. Caller must hold mu.
+func lookupTopoHealthOverride(sliceName, igmName, topoID string) string {
+	// 1. Per-partition override takes precedence across all slices.
+	if inj, ok := sliceInjections[sliceName]; ok {
+		if h, exists := inj.InjectedTopoHealth[topoID]; exists && h != "" {
+			return h
+		}
+	}
+	names := sortedSliceInjectionNames()
+	for _, sn := range names {
+		if h, exists := sliceInjections[sn].InjectedTopoHealth[topoID]; exists && h != "" {
+			return h
+		}
+	}
+	// 2. Fall back to IGM-level override (effective slice first, then sorted slices).
+	if inj, ok := sliceInjections[sliceName]; ok {
+		if h, exists := inj.InjectedTopoHealth[igmName]; exists && h != "" {
+			return h
+		}
+	}
+	for _, sn := range names {
+		if h, exists := sliceInjections[sn].InjectedTopoHealth[igmName]; exists && h != "" {
+			return h
+		}
+	}
+	return ""
+}
+
+// mergeTopologyState merges non-zero override fields onto base without mutating either input.
+func mergeTopologyState(base, override *AcceleratorTopologyStateStruct) *AcceleratorTopologyStateStruct {
+	if base == nil && override == nil {
+		return nil
+	}
+	merged := &AcceleratorTopologyStateStruct{}
+	if base != nil {
+		*merged = *base
+	}
+	if override != nil {
+		if override.CurrentState != "" {
+			merged.CurrentState = override.CurrentState
+		}
+		if override.ExternalId != "" {
+			merged.ExternalId = override.ExternalId
+		}
+		if override.Error != nil {
+			merged.Error = override.Error
+		}
+		if override.ErrorTimestamp != "" {
+			merged.ErrorTimestamp = override.ErrorTimestamp
+		}
+		if override.StateDetails != nil {
+			merged.StateDetails = override.StateDetails
+		}
+		if override.StateDetailsTimestamp != "" {
+			merged.StateDetailsTimestamp = override.StateDetailsTimestamp
+		}
+	}
+	return merged
+}
+
+func buildPartitionFormabilityItem(
+	project, zone, igmName, subblock, sliceName, topoID string,
+	info *CustomAcceleratorTopologyInfo,
+) *previewcompute.PartitionFormability {
+	effectiveSlice := sliceName
+	if info.SliceName != "" {
+		effectiveSlice = info.SliceName
+	}
+
+	infraHealth := info.AcceleratorTopologyHealth
+	if healthOverride := lookupTopoHealthOverride(effectiveSlice, igmName, topoID); healthOverride != "" {
+		infraHealth = healthOverride
+	}
+	if infraHealth == "" {
+		infraHealth = string(AcceleratorTopologyHealthStatusHealthy)
+	}
+
+	instState := mapInstancesHealthToAIRInstanceState(info.InstancesHealth)
+
+	stateOverride := lookupTopologyStateOverride(effectiveSlice, igmName, topoID, info.AcceleratorTopologyState)
+	stateStruct := mergeTopologyState(info.AcceleratorTopologyState, stateOverride)
+
+	usageState := usageStateFree
+	interconnectRef := ""
+	var statusErr *previewcompute.PartitionFormabilityStatusError
+	if stateStruct != nil {
+		if isTopologyActive(stateStruct) {
+			usageState = usageStateInUse
+			if stateStruct.ExternalId != "" {
+				interconnectRef = fmt.Sprintf("projects/%s/zones/%s/acceleratorInterconnects/%s",
+					project, zone, stateStruct.ExternalId)
+			}
+		}
+		if stateStruct.Error != nil && len(stateStruct.Error.Errors) > 0 {
+			errs := make([]*previewcompute.PartitionFormabilityStatusErrorErrors, 0, len(stateStruct.Error.Errors))
+			for _, e := range stateStruct.Error.Errors {
+				errs = append(errs, &previewcompute.PartitionFormabilityStatusErrorErrors{
+					Code:    e.Code,
+					Message: e.Message,
+				})
+			}
+			statusErr = &previewcompute.PartitionFormabilityStatusError{Errors: errs}
+		}
+	}
+
+	// Infer IN_USE/ref from claiming interconnects unless an explicit CurrentState override
+	// forced FREE (e.g. INACTIVE), while still filling missing interconnectRef on ACTIVE overrides.
+	if stateOverride == nil || stateOverride.CurrentState == "" ||
+		(usageState == usageStateInUse && interconnectRef == "") {
+		if claimingIC := findClaimingInterconnect(topoID, ""); claimingIC != "" {
+			usageState = usageStateInUse
+			interconnectRef = fmt.Sprintf("projects/%s/zones/%s/acceleratorInterconnects/%s",
+				project, zone, claimingIC)
+		}
+	}
+
+	return &previewcompute.PartitionFormability{
+		PartitionId:         topoID,
+		AcceleratorTopology: info.AcceleratorTopology,
+		Parent:              info.Parent,
+		Subblock:            subblock,
+		Status: &previewcompute.PartitionFormabilityStatus{
+			InfrastructureHealth:    infraHealth,
+			InstanceState:           instState,
+			UsageState:              usageState,
+			AcceleratorInterconnect: interconnectRef,
+			Error:                   statusErr,
+		},
+	}
+}
+
+func handleQueryFormability(w http.ResponseWriter, r *http.Request) {
+	mu.Lock()
+	defer mu.Unlock()
+	recordQPS("QueryFormability")
+
+	var req previewcompute.QueryFormabilityRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		http.Error(w, "Failed to decode request body", http.StatusBadRequest)
+		return
+	}
+
+	zone := getResourceName(getResourceFromPath(r.URL.Path, "zones"))
+	project := getResourceName(getResourceFromPath(r.URL.Path, "projects"))
+
+	type igmMatch struct {
+		igmName  string
+		subblock string
+	}
+	var matches []igmMatch
+	var unmatchedSubblocks []string
+	seenIGMs := make(map[string]bool)
+
+	if len(req.Subblocks) > 0 {
+		for _, sb := range req.Subblocks {
+			igms := matchIGMsForSubblock(sb)
+			if len(igms) == 0 {
+				unmatchedSubblocks = append(unmatchedSubblocks, sb)
+				continue
+			}
+			for _, igmName := range igms {
+				if !seenIGMs[igmName] {
+					seenIGMs[igmName] = true
+					matches = append(matches, igmMatch{igmName: igmName, subblock: sb})
+				}
+			}
+		}
+	} else {
+		for igmName := range gceResources.MigTopologies {
+			matches = append(matches, igmMatch{igmName: igmName, subblock: igmName})
+		}
+	}
+
+	// Check timeouts & errors once per involved slice across all slices associated with each IGM
+	// (before reading final topology state).
+	checkedSlices := make(map[string]bool)
+	for _, m := range matches {
+		for _, sliceName := range slicesForIGM(m.igmName) {
+			if checkedSlices[sliceName] {
+				continue
+			}
+			checkedSlices[sliceName] = true
+			if sleepAndCheckAirInjections(w, sliceName, QueryFormability, GetAvailableTopologies) {
+				return
+			}
+		}
+	}
+
+	items := make([]*previewcompute.PartitionFormability, 0)
+	for _, m := range matches {
+		topos := gceResources.MigTopologies[m.igmName]
+		sliceName := resolveFreeMIGSliceName(m.igmName)
+		if sliceName == "" {
+			sliceName, _ = findSliceForIGM(m.igmName)
+		}
+		for topoID, info := range topos {
+			if info == nil {
+				continue
+			}
+			items = append(items, buildPartitionFormabilityItem(
+				project, zone, m.igmName, m.subblock, sliceName, topoID, info,
+			))
+		}
+	}
+
+	for _, sb := range unmatchedSubblocks {
+		items = append(items, &previewcompute.PartitionFormability{
+			Subblock: sb,
+			Status: &previewcompute.PartitionFormabilityStatus{
+				InstanceState: airInstanceStateNotReady,
+				Error: &previewcompute.PartitionFormabilityStatusError{
+					Errors: []*previewcompute.PartitionFormabilityStatusErrorErrors{
+						{
+							Code:    "NOT_FOUND",
+							Message: fmt.Sprintf("subblock %q not found in mock GCE topologies", sb),
+						},
+					},
+				},
+			},
+		})
+	}
+
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].PartitionId != items[j].PartitionId {
+			return items[i].PartitionId < items[j].PartitionId
+		}
+		return items[i].Subblock < items[j].Subblock
+	})
+
+	handle(w, r, &previewcompute.QueryFormabilityResponse{Items: items})
+}
+
+// handleListAcceleratorInterconnectMemberInstances is a stub for listing member instances
+// of an AcceleratorInterconnect (not currently called by the controller).
+func handleListAcceleratorInterconnectMemberInstances(w http.ResponseWriter, r *http.Request) {
+	mu.Lock()
+	defer mu.Unlock()
+	handle(w, r, &previewcompute.AcceleratorInterconnectMemberInstancesListResponse{
+		Items: []*previewcompute.AcceleratorInterconnectMemberInstance{},
+	})
 }

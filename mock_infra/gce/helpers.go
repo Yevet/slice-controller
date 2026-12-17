@@ -37,18 +37,26 @@ const (
 	AttachMIGToMMIG         InjectedOperationStep = "AttachMIGToMMIG"
 	DetachMIGFromMMIG       InjectedOperationStep = "DetachMIGFromMMIG"
 	GetAvailableTopologies  InjectedOperationStep = "GetAvailableTopologies"
+	// AIR steps; for compatibility with legacy MMIG failure tests, these also honor
+	// CreateMMIG / DeleteMMIG / GetMMIG / GetAvailableTopologies injections respectively.
+	InsertAcceleratorInterconnect InjectedOperationStep = "InsertAcceleratorInterconnect"
+	DeleteAcceleratorInterconnect InjectedOperationStep = "DeleteAcceleratorInterconnect"
+	GetAcceleratorInterconnect    InjectedOperationStep = "GetAcceleratorInterconnect"
+	QueryFormability              InjectedOperationStep = "QueryFormability"
 )
 
 // Constants for operation name prefixes.
 const (
-	OpPrefixCreatePolicy = "op-createpolicy-"
-	OpPrefixDeletePolicy = "op-deletepolicy-"
-	OpPrefixCreateMMIG   = "op-createmmig-"
-	OpPrefixDeleteMMIG   = "op-deletemmig-"
-	OpPrefixAttachMIGs   = "op-attachmigs-"
-	OpPrefixDetachMIGs   = "op-detachmigs-"
-	OpPrefixConfigure    = "op-configure-"
-	defaultSliceName     = "default"
+	OpPrefixCreatePolicy       = "op-createpolicy-"
+	OpPrefixDeletePolicy       = "op-deletepolicy-"
+	OpPrefixCreateMMIG         = "op-createmmig-"
+	OpPrefixDeleteMMIG         = "op-deletemmig-"
+	OpPrefixAttachMIGs         = "op-attachmigs-"
+	OpPrefixDetachMIGs         = "op-detachmigs-"
+	OpPrefixConfigure          = "op-configure-"
+	OpPrefixInsertInterconnect = "op-insertinterconnect-"
+	OpPrefixDeleteInterconnect = "op-deleteinterconnect-"
+	defaultSliceName           = "default"
 )
 
 // MMIGHealthStatus defines the type for MMIG health status strings.
@@ -135,6 +143,25 @@ func operationDone(opName, opType, selfLink, targetLink, region, zone string) *a
 	}
 }
 
+// failedOperation returns an operation that finished with an error. GCE reports a failed
+// operation as DONE, with the error attached.
+func failedOperation(opName, code, message string) *alphacompute.Operation {
+	if code == "" {
+		code = "INVALID_FIELD_VALUE"
+	}
+	if message == "" {
+		message = "injected operation error"
+	}
+	return &alphacompute.Operation{
+		Name:   opName,
+		Kind:   "compute#operation",
+		Status: opStatusDone,
+		Error: &alphacompute.OperationError{
+			Errors: []*alphacompute.OperationErrorErrors{{Code: code, Message: message}},
+		},
+	}
+}
+
 func getResourceName(path string) string {
 	parts := strings.Split(path, "/")
 	return parts[len(parts)-1]
@@ -180,6 +207,8 @@ func getSliceNameFromResource(resourceName string) (string, bool) {
 		OpPrefixDeleteMMIG,
 		OpPrefixAttachMIGs,
 		OpPrefixDetachMIGs,
+		OpPrefixInsertInterconnect,
+		OpPrefixDeleteInterconnect,
 	}
 	for _, prefix := range prefixes {
 		if strings.HasPrefix(resourceName, prefix) {
